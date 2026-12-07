@@ -4,6 +4,8 @@ mod app;
 mod docfixture;
 mod gitops;
 mod icon;
+mod mcp;
+mod mcp_http;
 mod service;
 mod store;
 mod sync;
@@ -15,6 +17,11 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+
+    // `hmb --mcp`: MCP server for AI assistants on stdin/stdout (Claude Code, Kiro …).
+    if args.iter().any(|a| a == "--mcp") {
+        std::process::exit(mcp::run());
+    }
 
     // `hmb --snippet [text…] [--source name]`: store a snippet and exit.
     // Without text the snippet is read from stdin (used by the right-click service).

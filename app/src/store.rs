@@ -97,6 +97,7 @@ impl Default for Config {
     }
 }
 
+pub const DEFAULT_MCP_PORT: u16 = 7341;
 pub const DEFAULT_TITLE: &str = "Mein Blog";
 pub const TITLE_MAX: usize = 32;
 
@@ -116,11 +117,18 @@ pub fn clean_title(t: &str) -> String {
 pub struct Profiles {
     pub active: usize,
     pub profiles: Vec<Config>,
+    /// `hmb --mcp` answers AI assistants (Claude Code, Kiro …) only when this is on.
+    pub mcp_enabled: bool,
+    /// … and may create and change entries and snippets only when this is on, too.
+    pub mcp_write: bool,
+    /// While the app runs, the MCP server also listens on http://127.0.0.1:<mcp_port>/mcp.
+    pub mcp_http: bool,
+    pub mcp_port: u16,
 }
 
 impl Default for Profiles {
     fn default() -> Self {
-        Profiles { active: 0, profiles: vec![Config::default()] }
+        Profiles { active: 0, profiles: vec![Config::default()], mcp_enabled: false, mcp_write: false, mcp_http: true, mcp_port: DEFAULT_MCP_PORT }
     }
 }
 
@@ -258,7 +266,7 @@ pub fn parse_profiles(text: &str) -> Profiles {
         if cfg.title.trim().is_empty() || !text.contains("\"title\"") {
             cfg.title = title_from(&cfg);
         }
-        Profiles { active: 0, profiles: vec![cfg] }
+        Profiles { active: 0, profiles: vec![cfg], ..Default::default() }
     };
     if p.profiles.is_empty() {
         p.profiles.push(Config::default());

@@ -641,6 +641,88 @@ pub struct Repair {
     pub removed: usize,
     pub restored: Vec<String>,
     pub conflicts: Vec<String>,
+    /// full paths of the copies that differ from their original (the person decides)
+    pub conflict_paths: Vec<PathBuf>,
+}
+
+/// Same article in both folders, even when an earlier version rewrote the front matter
+/// (quotes, tag spelling, `id:`, list style, trailing newline): same title, date, tags,
+/// abstract, body, draft flag and further front matter fields, and the same other files.
+fn same_article(cfg: &Config, a: &Path, b: &Path) -> bool {
+    let read = |d: &Path| fs::read_to_string(d.join("index.md")).ok().map(|t| store::parse_article(&t, "", cfg));
+    let (Some(x), Some(y)) = (read(a), read(b)) else { return false };
+    let mut fa = dir_files(a);
+    let mut fb = dir_files(b);
+    fa.remove("index.md");
+    fb.remove("index.md");
+    fa == fb
+        && x.title.trim() == y.title.trim()
+        && x.date == y.date
+        && store::normalize_tags(&x.tags) == store::normalize_tags(&y.tags)
+        && x.abstract_.trim() == y.abstract_.trim()
+        && x.body.trim() == y.body.trim()
+        && x.draft == y.draft
+        && x.extra == y.extra
+}
+
+/// Removes empty folders below `dir` (and `dir` itself when it ends up empty).
+fn remove_empty_tree(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else { return false };
+    let mut empty = true;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            if !remove_empty_tree(&p) {
+                empty = false;
+            }
+        } else if e.file_name() == ".DS_Store" {
+            let _ = fs::remove_file(&p);
+        } else {
+            empty = false;
+        }
+    }
+    empty && fs::remove_dir(dir).is_ok()
+}
+
+/// Settles one differing copy found by `repair_nested`: `keep_copy` puts the copy in place of
+/// the original (noted as a change for the next sync), otherwise the copy is deleted.
+pub fn resolve_copy(cfg: &Config, copy: &Path, keep_copy: bool) -> Result<String, String> {
+    let names = nest_names(cfg);
+    for root in repair_roots(cfg) {
+        let Ok(rel) = copy.strip_prefix(&root) else { continue };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let Some(rest) = strip_nest(&rel, &names) else { continue };
+        let dst = root.join(rest);
+        if keep_copy {
+            if dst.exists() {
+                fs::remove_dir_all(&dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+            }
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            fs::rename(copy, &dst).map_err(|e| format!("{}: {e}", copy.display()))?;
+            if canon(&root) == canon(&cfg.content_root()) {
+                if let Ok(t) = fs::read_to_string(dst.join("index.md")) {
+                    let rel_dir = format!("{}{rest}", cfg.root_prefix());
+                    let a = store::parse_article(&t, &rel_dir, cfg);
+                    store::log_tx(cfg, &a, "updated")?;
+                }
+            }
+        } else {
+            fs::remove_dir_all(copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+        }
+        prune_empty(copy, &root);
+        for n in &names {
+            remove_empty_tree(&root.join(n));
+        }
+        let pending: Vec<_> = store::load_pending(&cfg.meta_dir())
+            .into_iter()
+            .filter(|e| strip_nest(&e.dir(), &names).is_none())
+            .collect();
+        store::save_pending(&cfg.meta_dir(), &pending)?;
+        return Ok(rest.to_string());
+    }
+    Err(format!("{} ist keine Kopie im Content- oder Sync-Ordner.", copy.display()))
 }
 
 /// Repairs nested copies: identical copies are removed, copies whose original is missing are
@@ -648,7 +730,7 @@ pub struct Repair {
 /// Noted local changes that only concern these copies are dropped.
 pub fn repair_nested(cfg: &Config) -> Result<Repair, String> {
     let names = nest_names(cfg);
-    let mut rep = Repair { removed: 0, restored: Vec::new(), conflicts: Vec::new() };
+    let mut rep = Repair { removed: 0, restored: Vec::new(), conflicts: Vec::new(), conflict_paths: Vec::new() };
     for root in repair_roots(cfg) {
         for _round in 0..8 {
             let dirs = store::article_dirs(&root);
@@ -663,13 +745,14 @@ pub fn repair_nested(cfg: &Config) -> Result<Repair, String> {
                     continue;
                 }
                 if dst.join("index.md").exists() {
-                    if same_dir(&src, &dst) {
+                    if same_dir(&src, &dst) || same_article(cfg, &src, &dst) {
                         fs::remove_dir_all(&src).map_err(|e| format!("{}: {e}", src.display()))?;
                         prune_empty(&src, &root);
                         rep.removed += 1;
                         changed = true;
                     } else if !rep.conflicts.contains(d) {
                         rep.conflicts.push(d.clone());
+                        rep.conflict_paths.push(src.clone());
                     }
                 } else {
                     if let Some(parent) = dst.parent() {
@@ -689,6 +772,10 @@ pub fn repair_nested(cfg: &Config) -> Result<Repair, String> {
             if !changed {
                 break;
             }
+        }
+        // folders the copies left behind without any article in them
+        for n in &names {
+            remove_empty_tree(&root.join(n));
         }
     }
     // intermediate moves (copy of a copy) are not worth reporting
@@ -945,5 +1032,32 @@ mod nested_content_tests {
         assert!(site.join("transactions/transaction-2026-11-23-11-38.json").exists());
         assert!(site.join("content/post/a/index.md").exists());
         let _ = fs::remove_dir_all(&t);
+    }
+}
+
+#[cfg(test)]
+mod rewritten_copy_tests {
+    use super::*;
+
+    /// `HMB_REPAIR_FIXTURE=<copy of a data folder>` (content in `post/`, a nested `post/post/…`
+    /// copy whose front matter was rewritten) – never point it at the real blog.
+    #[test]
+    fn rewritten_copy_counts_as_same() {
+        let Ok(dir) = std::env::var("HMB_REPAIR_FIXTURE") else { return };
+        let base = PathBuf::from(&dir);
+        let cfg = Config {
+            data_dir: base.join("data"),
+            content_subdir: "post".into(),
+            sync_dir: base.join("sync"),
+            ..Default::default()
+        };
+        println!("vorher: {:?}", nested_copies(&cfg));
+        let r = repair_nested(&cfg).unwrap();
+        println!("entfernt {}, zurück {:?}, Konflikte {:?}", r.removed, r.restored, r.conflicts);
+        assert!(nested_copies(&cfg).is_empty());
+        assert!(r.conflicts.is_empty());
+        assert!(!base.join("data/post/post").exists());
+        assert!(!base.join("sync/post").exists());
+        assert!(base.join("data/post/2024/split-ctr-s3-objects/index.md").exists());
     }
 }

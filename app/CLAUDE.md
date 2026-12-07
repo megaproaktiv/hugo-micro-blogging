@@ -9,6 +9,14 @@ UI texts are German. Code comments are English.
 - `src/app/*.rs` contains `impl HmbApp` blocks per area (editor, images, panels, windows, widgets).
 - `src/store.rs` handles articles on disk, `src/sync.rs` the transaction-based folder sync,
   `src/tray.rs` the menu bar icon (objc2).
+- `src/mcp.rs` is the MCP server (`hmb --mcp`, JSON-RPC on stdin/stdout, one message per line).
+  Nothing may print to stdout in that mode except replies. It re-reads `Profiles::mcp_enabled` /
+  `mcp_write` on every `tools/call`; writes go through `store::save_article` + `store::log_tx`.
+  `src/mcp_http.rs` serves the same handler as Streamable HTTP (`POST /mcp`, JSON answers, no SSE)
+  on 127.0.0.1:`Profiles::mcp_port` while the app runs; `sync_mcp_server()` in `update()` starts and
+  stops it. It refuses non-loopback `Host` and foreign web `Origin` headers.
+  `src/app/mcp_window.rs` holds the switches and the Claude Code / Kiro notes; the app reloads
+  when the pending-changes file changes (`watch_files`).
 - `release/make-dmg.sh` builds `dist/hmb-<version>-macos-<arch>.dmg` plus `.sha256`.
 - `changelog.md` follows Keep a Changelog. The version lives in `Cargo.toml`.
 

@@ -189,7 +189,7 @@ pub fn build(dir: &Path) -> Result<(), String> {
         client: "mac".into(),
         ..Default::default()
     };
-    let profiles = store::Profiles { active: 0, profiles: vec![cfg, second] };
+    let profiles = store::Profiles { active: 0, profiles: vec![cfg, second], ..Default::default() };
     let cfg_path = dir.join("Library/Application Support/hmb/config.json");
     fs::create_dir_all(cfg_path.parent().unwrap()).map_err(|e| e.to_string())?;
     fs::write(&cfg_path, serde_json::to_string_pretty(&profiles).map_err(|e| e.to_string())?)

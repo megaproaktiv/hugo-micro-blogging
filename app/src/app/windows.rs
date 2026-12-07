@@ -22,6 +22,9 @@ impl HmbApp {
         if self.show_snippets {
             self.snippets_window(ctx);
         }
+        if self.show_mcp {
+            self.mcp_window(ctx);
+        }
     }
 
     fn delete_window(&mut self, ctx: &egui::Context) {
@@ -103,6 +106,7 @@ impl HmbApp {
         let mut reveal = false;
         let mut full_sync = false;
         let mut cleanup = false;
+        let mut resolve: Option<(PathBuf, bool)> = None;
         let mut remove_profile = false;
         let mut pick: Option<(PickKind, PathBuf)> = None;
         egui::Window::new("Einstellungen")
@@ -345,7 +349,35 @@ impl HmbApp {
                                     ui.label(RichText::new(d.display().to_string()).small().monospace().color(MUTED));
                                 }
                             });
-                            if !self.confirm_cleanup {
+                            let open_conflicts: Vec<PathBuf> =
+                                self.dupe_conflicts.iter().filter(|p| p.is_dir()).cloned().collect();
+                            if !open_conflicts.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Diese Kopien weichen vom Original ab – welche Fassung soll bleiben?")
+                                        .strong()
+                                        .color(WARN),
+                                );
+                                for c in &open_conflicts {
+                                    ui.label(RichText::new(c.display().to_string()).small().monospace().color(MUTED));
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .button("Original behalten")
+                                            .on_hover_text("Löscht die Kopie, das Original bleibt unverändert")
+                                            .clicked()
+                                        {
+                                            resolve = Some((c.clone(), false));
+                                        }
+                                        if ui
+                                            .button("Kopie übernehmen")
+                                            .on_hover_text("Ersetzt das Original durch die Kopie (wird beim nächsten Synchronisieren übertragen)")
+                                            .clicked()
+                                        {
+                                            resolve = Some((c.clone(), true));
+                                        }
+                                    });
+                                }
+                            } else if !self.confirm_cleanup {
                                 if ui.button("🧹  Doppelte Ordner reparieren …").clicked() {
                                     self.confirm_cleanup = true;
                                 }
@@ -363,6 +395,20 @@ impl HmbApp {
                             }
                         });
                 }
+                ui.separator();
+                ui.label(RichText::new("KI-Assistenten (MCP-Server)").strong());
+                ui.label(
+                    RichText::new("Claude Code, Kiro & Co. können Einträge lesen, suchen und – wenn erlaubt – schreiben.")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("MCP-Server …").clicked() {
+                        self.show_mcp = true;
+                    }
+                    let (state, color) = self.mcp_state();
+                    ui.label(RichText::new(state).small().color(color));
+                });
                 ui.separator();
                 ui.label(RichText::new("Rechtsklick-Menü (macOS)").strong());
                 let txt = format!(
@@ -463,12 +509,30 @@ impl HmbApp {
                         r.restored.len()
                     );
                     if !r.conflicts.is_empty() {
-                        msg.push_str(&format!(" {} abweichende Fassung(en) bitte selbst prüfen: {}", r.conflicts.len(), r.conflicts.join(", ")));
+                        msg.push_str(&format!(
+                            " {} abweichende Fassung(en) – in den Einstellungen wählen, welche bleibt: {}",
+                            r.conflicts.len(),
+                            r.conflicts.join(", ")
+                        ));
                     }
+                    self.dupe_conflicts = r.conflict_paths;
                     self.set_status(msg, r.conflicts.is_empty());
                 }
                 Err(e) => self.set_status(format!("Aufräumen fehlgeschlagen: {e}"), false),
             }
+            self.dupes = sync::nested_copies(&self.cfg);
+        }
+        if let Some((copy, keep_copy)) = resolve {
+            match sync::resolve_copy(&self.cfg, &copy, keep_copy) {
+                Ok(rest) => {
+                    self.editor = None;
+                    self.reload();
+                    let what = if keep_copy { "Kopie übernommen" } else { "Original behalten, Kopie gelöscht" };
+                    self.set_status(format!("{what}: {rest}"), true);
+                }
+                Err(e) => self.set_status(format!("Nicht repariert: {e}"), false),
+            }
+            self.dupe_conflicts.retain(|p| p.is_dir());
             self.dupes = sync::nested_copies(&self.cfg);
         }
         if full_sync {

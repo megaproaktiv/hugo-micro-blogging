@@ -5,6 +5,7 @@ mod editor;
 mod git;
 mod profiles;
 mod images;
+mod mcp_window;
 mod panels;
 mod widgets;
 mod windows;
@@ -119,6 +120,16 @@ pub struct HmbApp {
     news: Option<Vec<TxEntry>>,
 
     show_settings: bool,
+    show_mcp: bool,
+    /// MCP server on 127.0.0.1 while the app runs (see `mcp_http.rs`)
+    mcp_server: Option<crate::mcp_http::HttpServer>,
+    mcp_server_err: Option<String>,
+    /// port already tried (no retry every frame after an error)
+    mcp_tried_port: Option<u16>,
+    /// notes in the MCP window: connect by address (true) or by starting the program
+    mcp_via_url: bool,
+    /// change time of the pending-changes file: changed by someone else (MCP) -> reload
+    pending_mtime: Option<SystemTime>,
     settings_draft: Config,
     show_onto: bool,
     show_snippets: bool,
@@ -127,6 +138,8 @@ pub struct HmbApp {
     /// exact copies one level deeper (left behind by an earlier sync)
     dupes: Vec<PathBuf>,
     confirm_cleanup: bool,
+    /// copies that differ from their original: the person picks which one stays
+    dupe_conflicts: Vec<PathBuf>,
     startup_note: Option<String>,
     /// file dialog running outside the event handler (see `start_pick`)
     pending_pick: Option<(PickKind, std::sync::mpsc::Receiver<Vec<PathBuf>>)>,
@@ -202,12 +215,19 @@ impl HmbApp {
             sync_rx: None,
             news: None,
             show_settings: false,
+            show_mcp: false,
+            mcp_server: None,
+            mcp_server_err: None,
+            mcp_tried_port: None,
+            mcp_via_url: true,
+            pending_mtime: None,
             show_onto: false,
             show_snippets: false,
             new_snippet: String::new(),
             confirm_delete: false,
             dupes: Vec::new(),
             confirm_cleanup: false,
+            dupe_conflicts: Vec::new(),
             startup_note: None,
             tray,
             quitting: false,
@@ -242,6 +262,7 @@ impl HmbApp {
                 app.show_settings = true;
             }
             Some("snippets") => app.show_snippets = true,
+            Some("mcp") => app.show_mcp = true,
             Some("editor") => {
                 app.view = ViewMode::Split;
                 if let Some(ed) = &mut app.editor {
@@ -275,6 +296,7 @@ impl HmbApp {
         self.onto = Ontology::load(&self.cfg.meta_dir());
         self.snippets = store::load_snippets(&self.cfg.meta_dir());
         self.snippets_mtime = widgets::mtime(&store::snippets_path(&self.cfg.meta_dir()));
+        self.pending_mtime = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
         // refresh an open, unchanged article from disk (e.g. after a sync)
         if let Some(ed) = &mut self.editor {
             if !ed.dirty() && !ed.is_new {
@@ -414,6 +436,7 @@ impl HmbApp {
         match store::save_article(&self.cfg, &ed.a) {
             Ok(()) => {
                 let _ = store::log_tx(&self.cfg, &ed.a, action);
+                self.pending_mtime = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
                 ed.is_new = false;
                 ed.saved = ed.a.clone();
                 let a = ed.a.clone();
@@ -438,6 +461,7 @@ impl HmbApp {
         match store::delete_article(&self.cfg, &ed.saved) {
             Ok(()) => {
                 let _ = store::log_tx(&self.cfg, &ed.saved, "deleted");
+                self.pending_mtime = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
                 self.articles.retain(|a| a.rel_dir != ed.saved.rel_dir);
                 self.set_status(format!("Gelöscht: {}", ed.saved.id), true);
             }
@@ -562,6 +586,19 @@ impl HmbApp {
                 self.set_status("Neues Snippet empfangen.", true);
             }
         }
+        // entries written by someone else (the MCP server) are noted in the pending file
+        let m = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
+        if m != self.pending_mtime && self.sync_rx.is_none() {
+            let before = self.articles.len();
+            self.reload();
+            let n = self.articles.len();
+            let msg = if n > before {
+                format!("{} neue(r) Eintrag/Einträge von außen (z. B. MCP) übernommen.", n - before)
+            } else {
+                "Einträge von außen geändert – neu geladen.".to_string()
+            };
+            self.set_status(msg, true);
+        }
         ctx.request_repaint_after(std::time::Duration::from_secs(1));
     }
 
@@ -667,6 +704,7 @@ impl eframe::App for HmbApp {
         self.poll_pick(ctx);
         self.poll_sync();
         self.watch_files(ctx);
+        self.sync_mcp_server();
         self.shortcuts(ctx);
         self.close_handling(ctx);
         self.top_bar(ctx);
