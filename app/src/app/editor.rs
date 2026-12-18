@@ -254,6 +254,48 @@ impl HmbApp {
                 }
             });
             ui.end_row();
+
+            ui.label(RichText::new("Kategorien").color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                for c in store::CATEGORIES {
+                    let on = ed.a.categories.iter().any(|x| x == c);
+                    let text = RichText::new(format!("{} {}", if on { "✔" } else { "+" }, store::category_label(c))).small();
+                    let b = if on {
+                        egui::Button::new(text.color(Color32::WHITE)).fill(ACCENT)
+                    } else {
+                        egui::Button::new(text.color(MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::new(1.0, LINE))
+                    }
+                    .corner_radius(CornerRadius::same(9));
+                    let tip = if on { "Kategorie entfernen" } else { "Kategorie setzen" };
+                    if ui.add(b).on_hover_text(tip).clicked() {
+                        if on {
+                            ed.a.categories.retain(|x| x != c);
+                        } else {
+                            ed.a.categories.push(c.to_string());
+                        }
+                        changed = true;
+                    }
+                }
+                // categories from older articles that are not in the list: shown, can only be removed
+                let mut remove = None;
+                for (i, c) in ed.a.categories.iter().enumerate() {
+                    if store::CATEGORIES.contains(&c.as_str()) {
+                        continue;
+                    }
+                    let b = egui::Button::new(RichText::new(format!("{}  ✖", store::category_label(c))).small().color(MUTED))
+                        .fill(Color32::from_rgb(243, 244, 246))
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(9));
+                    if ui.add(b).on_hover_text("Nicht in der Liste der Kategorien – entfernen").clicked() {
+                        remove = Some(i);
+                    }
+                }
+                if let Some(i) = remove {
+                    ed.a.categories.remove(i);
+                    changed = true;
+                }
+            });
+            ui.end_row();
         });
 
         ui.add_space(6.0);

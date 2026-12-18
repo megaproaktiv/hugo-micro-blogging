@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-18
+
+### Added
+
+- MCP-Werkzeuge zum Veröffentlichen aus KI-Assistenten: `add_image` (Bild per Pfad oder Base64 hochladen,
+  Bild-Tag wird angehängt), `delete_entry`, `set_tag_parent` (Tag-Ontologie), `sync_status`, `sync`,
+  `git_status`, `git_pull` (danach automatisch synchronisieren) und `publish` (synchronisieren, commit,
+  pull, push). `get_entry` nennt jetzt auch die Bilder im Ordner des Eintrags.
+- Neuer Schalter „Git und Veröffentlichen erlauben“ im Fenster „MCP-Server …“ (standardmäßig aus).
+- Anleitung für Claude Code, Claude Desktop und Kiro: `doc/MCP.md`.
+- Kategorien im Editor (unter den Tags): Aws, Development, Connect, Testing, Tools zum Anklicken;
+  gespeichert als `categories:` im Frontmatter. Auch über MCP (`create_entry`, `update_entry`).
+- Windows-Version (`hmb-<version>-windows-x86_64.zip`, x86_64): dasselbe Programm mit Symbol im Infobereich;
+  gebaut auf dem Mac mit `release/make-windows.sh`. Der Rechtsklick-Dienst für Snippets bleibt Mac-only.
+
+### Changed
+
+- Es synchronisiert immer nur einer gleichzeitig (App, `hmb --sync` oder MCP); die anderen warten kurz.
+- Die App übernimmt den Sync-Stand und Tag-Änderungen, die ein Assistent geschrieben hat.
+- Bilder werden beim Einfügen auf echten Bildinhalt geprüft (höchstens 25 MB).
+- Synchronisieren ohne Transaktionsdateien: hmb vergleicht die Dateien beider Ordner direkt. Neues und
+  Geändertes wird in beide Richtungen kopiert (auf beiden Seiten geändert: die neuere Fassung gewinnt).
+  Gelöscht wird nur, was beim letzten Abgleich auf beiden Seiten lag und seitdem auf einer Seite gelöscht
+  wurde. Den Stand merkt sich hmb in seinem Datenordner, nicht im Blog. Es werden keine
+  `transaction-….json` mehr geschrieben.
+- Vollsynchronisierung löscht nie etwas. Ist eine Seite plötzlich leer oder würde mehr als die Hälfte
+  gelöscht, bricht der Abgleich ab, ohne etwas zu ändern.
+
+### Fixed
+
+- Von Hand in den Blog gelegte Dateien (z. B. ein PDF neben `index.md`) wurden beim Synchronisieren gelöscht,
+  weil der Artikelordner komplett durch die Fassung der App ersetzt wurde. Sie bleiben jetzt erhalten und
+  werden in die App geholt.
+
 
 ## [0.3.0] - 2026-12-07
 

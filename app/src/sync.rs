@@ -2,32 +2,30 @@
 //! the Hugo blog, which the person keeps in Git themselves). No network, no Git here.
 //!
 //! Both sides are treated as *content folders*: an article `aws/mock/overcast` lives in
-//! `<app content>/aws/mock/overcast/` and `<sync folder>/aws/mock/overcast/`. Transaction files
-//! are kept in `<sync folder>/transactions/transaction-YYYY-MM-dd-HH-mm.json`.
+//! `<app content>/aws/mock/overcast/` and `<sync folder>/aws/mock/overcast/`.
 //!
-//! Normal sync:
-//!   1. read the transaction files starting at the last processed stamp (several files can share
-//!      one stamp) and copy the folders listed there into the app (new ones are imported,
-//!      existing ones overwritten);
-//!   2. copy the local changes (pending list) into the sync folder and describe them in a new
-//!      transaction file;
-//!   3. remember the last processed transaction file.
+//! The sync looks at the files themselves – no transaction files. It compares every file of both
+//! folders with the state both had after the last sync (kept privately in the app's data folder,
+//! `.hmb-sync-state.json`, never in the blog):
+//!   * a file only on one side that was not there at the last sync is new: it is copied over;
+//!   * a file changed on one side only is copied over; changed on both sides: the newer one wins;
+//!   * a file is deleted only if both sides had it at the last sync and one side deleted it since
+//!     (and the other side did not change it). Files someone added by hand (a PDF next to an
+//!     article …) are therefore never deleted.
 //!
-//! Full sync: compares every article folder on both sides, copies what is missing on either side,
-//! newer wins where both differ, writes a transaction file for everything written to the sync
-//! folder and marks all existing transaction files as processed.
+//! Full sync ignores the remembered state: nothing is deleted, everything missing is copied in
+//! both directions, and the newer file wins where both differ.
 
 use crate::store::{self, Config, Ontology, Snippet, TxEntry};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct SyncResult {
     pub log: Vec<String>,
-    /// changes that came from the sync folder (shown as "what's new")
+    /// articles that came from the sync folder (shown as "what's new")
     pub imported: Vec<TxEntry>,
-    pub last_tx: String,
-    pub last_tx_files: Vec<String>,
 }
 
 fn canon(p: &Path) -> PathBuf {
@@ -73,44 +71,6 @@ fn check(cfg: &Config) -> Result<(PathBuf, PathBuf), String> {
     Ok((local, cfg.sync_dir.clone()))
 }
 
-/// Replaces `dst` with a copy of `src` (all files of the article folder, incl. images).
-fn mirror(src: &Path, dst: &Path) -> Result<(), String> {
-    if dst.exists() {
-        fs::remove_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    }
-    copy_dir(src, dst)
-}
-
-fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
-    for e in fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))?.flatten() {
-        let name = e.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let p = e.path();
-        if p.is_dir() {
-            copy_dir(&p, &dst.join(&name))?;
-        } else {
-            fs::copy(&p, dst.join(&name)).map_err(|e| format!("{}: {e}", p.display()))?;
-        }
-    }
-    Ok(())
-}
-
-fn remove_dir(root: &Path, rel: &str) -> Result<bool, String> {
-    if rel.trim_matches('/').is_empty() {
-        return Ok(false);
-    }
-    let d = root.join(rel);
-    if d.is_dir() {
-        fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display()))?;
-        prune_empty(&d, root);
-        return Ok(true);
-    }
-    Ok(false)
-}
-
 /// Removes folders above `start` that became empty, up to (not including) `stop`.
 fn prune_empty(start: &Path, stop: &Path) {
     let mut p = start.parent().map(|p| p.to_path_buf());
@@ -153,29 +113,6 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     dir_files(a) == dir_files(b)
 }
 
-fn modified(dir: &Path) -> std::time::SystemTime {
-    fs::metadata(dir.join("index.md"))
-        .and_then(|m| m.modified())
-        .unwrap_or(std::time::UNIX_EPOCH)
-}
-
-fn entry_for(root: &Path, rel: &str, action: &str, cfg: &Config, client: &str) -> TxEntry {
-    let (id, title) = fs::read_to_string(root.join(rel).join("index.md"))
-        .map(|t| {
-            let a = store::parse_article(&t, &format!("{}{rel}", cfg.root_prefix()), cfg);
-            (a.id, a.title)
-        })
-        .unwrap_or_else(|_| (rel.replace('/', "-"), String::new()));
-    TxEntry {
-        time: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-        id,
-        action: action.into(),
-        path: rel.into(),
-        title,
-        client: client.into(),
-    }
-}
-
 /// Tag ontology and snippets are merged in both directions (local wins on differences).
 fn merge_extras(cfg: &Config) {
     let (data, sync) = (&cfg.meta_dir(), &store::meta_of(&cfg.sync_dir));
@@ -205,201 +142,352 @@ fn merge_extras(cfg: &Config) {
     }
 }
 
-/// Local pending changes (paths relative to the content folder), with safety rules:
-/// changes to nested copies (`content/…`) are never passed on, and a deletion is ignored
-/// when the article exists here again.
-fn pending(cfg: &Config) -> Vec<TxEntry> {
-    let names = nest_names(cfg);
-    let local = cfg.content_root();
-    store::load_pending(&cfg.meta_dir())
-        .into_iter()
-        .map(|mut e| {
-            e.path = e.dir();
-            e
-        })
-        .filter(|e| !e.path.is_empty() && strip_nest(&e.path, &names).is_none())
-        .filter(|e| !(e.action == "deleted" && local.join(&e.path).join("index.md").exists()))
-        .collect()
+/// Only one sync per profile at a time (the window, `hmb --sync` and the MCP server may race).
+struct SyncLock(PathBuf);
+
+impl SyncLock {
+    fn take(cfg: &Config) -> Result<SyncLock, String> {
+        let meta = cfg.meta_dir();
+        fs::create_dir_all(&meta).map_err(|e| e.to_string())?;
+        let path = meta.join(".hmb-sync.lock");
+        // a lock older than 10 minutes was left behind by a crash
+        if let Ok(m) = fs::metadata(&path).and_then(|m| m.modified()) {
+            if m.elapsed().map(|d| d.as_secs() > 600).unwrap_or(false) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        for _ in 0..50 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(SyncLock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(200))
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Es läuft gerade schon eine Synchronisierung – bitte gleich noch einmal versuchen.".into())
+    }
 }
 
-fn mark(stamp: &str, name: &str, last_tx: &mut String, last_files: &mut Vec<String>) {
-    if stamp > last_tx.as_str() {
-        *last_tx = stamp.to_string();
-        last_files.clear();
-    }
-    if stamp == last_tx.as_str() && !last_files.iter().any(|f| f == name) {
-        last_files.push(name.to_string());
+impl Drop for SyncLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
+
 
 pub fn sync(cfg: &Config) -> Result<SyncResult, String> {
-    let (local, remote) = check(cfg)?;
-    let mut log = migrate_layout(cfg);
-    let pending = pending(cfg);
-    let pending_dirs: BTreeSet<String> = pending.iter().map(|e| e.path.clone()).collect();
-
-    // 1) read new transaction files of the sync folder
-    let rmeta = store::meta_of(&remote);
-    let files = store::list_tx_files(&rmeta);
-    let todo: Vec<&(String, String)> = files
-        .iter()
-        .filter(|(stamp, name)| {
-            stamp.as_str() > cfg.last_tx.as_str()
-                || (*stamp == cfg.last_tx && !cfg.last_tx_files.contains(name))
-        })
-        .collect();
-    // newest action per folder wins
-    let mut changes: BTreeMap<String, TxEntry> = BTreeMap::new();
-    for (_, name) in &todo {
-        if let Some(f) = store::read_tx_file(&rmeta, name) {
-            for mut e in f.entries {
-                if e.client.is_empty() {
-                    e.client = f.client.clone();
-                }
-                let dir = e.dir();
-                if !dir.is_empty() && strip_nest(&dir, &nest_names(cfg)).is_none() {
-                    changes.insert(dir, e);
-                }
-            }
-        }
-    }
-    let mut imported = Vec::new();
-    let (mut n_new, mut n_upd, mut n_del, mut n_conf) = (0, 0, 0, 0);
-    for (dir, e) in &changes {
-        if pending_dirs.contains(dir) {
-            n_conf += 1; // changed here too: the local version wins and is written below
-            continue;
-        }
-        if e.action == "deleted" {
-            if remove_dir(&local, dir)? {
-                n_del += 1;
-                imported.push(e.clone());
-            }
-            continue;
-        }
-        let src = remote.join(dir);
-        if !src.join("index.md").exists() {
-            continue;
-        }
-        let dst = local.join(dir);
-        let existed = dst.exists();
-        if existed && same_dir(&src, &dst) {
-            continue;
-        }
-        mirror(&src, &dst)?;
-        if existed {
-            n_upd += 1;
-        } else {
-            n_new += 1;
-        }
-        imported.push(e.clone());
-    }
-    log.push(format!(
-        "{} Transaktionsdatei(en) gelesen: {n_new} neu, {n_upd} aktualisiert, {n_del} gelöscht.",
-        todo.len()
-    ));
-    if n_conf > 0 {
-        log.push(format!("{n_conf} Eintrag/Einträge auch hier geändert – die lokale Fassung gewinnt."));
-    }
-
-    // 2) write local changes into the sync folder
-    let mut written = Vec::new();
-    for e in &pending {
-        if e.action == "deleted" {
-            remove_dir(&remote, &e.path)?;
-            written.push(e.clone());
-        } else if local.join(&e.path).join("index.md").exists() {
-            mirror(&local.join(&e.path), &remote.join(&e.path))?;
-            written.push(e.clone());
-        }
-    }
-    let mut last_tx = cfg.last_tx.clone();
-    let mut last_files = cfg.last_tx_files.clone();
-    for (stamp, name) in &todo {
-        mark(stamp, name, &mut last_tx, &mut last_files);
-    }
-    if !written.is_empty() {
-        let name = store::write_tx_file(&rmeta, &cfg.client, &written)?;
-        if let Some(stamp) = store::tx_stamp(&name) {
-            mark(&stamp, &name, &mut last_tx, &mut last_files);
-        }
-        log.push(format!("{} lokale Änderung(en) geschrieben ({name}).", written.len()));
-    } else {
-        log.push("Keine lokalen Änderungen.".into());
-    }
-    store::save_pending(&cfg.meta_dir(), &[])?;
-    merge_extras(cfg);
-
-    Ok(SyncResult { log, imported, last_tx, last_tx_files: last_files })
+    let _lock = SyncLock::take(cfg)?;
+    run(cfg, false)
 }
 
 pub fn full_sync(cfg: &Config) -> Result<SyncResult, String> {
-    let (local, remote) = check(cfg)?;
-    let moved = migrate_layout(cfg);
-    let pending = pending(cfg);
-    let pending_dirs: BTreeSet<String> = pending.iter().map(|e| e.path.clone()).collect();
+    let _lock = SyncLock::take(cfg)?;
+    run(cfg, true)
+}
 
-    // deletions made here go out first
-    let mut written = Vec::new();
-    for e in pending.iter().filter(|e| e.action == "deleted") {
-        remove_dir(&remote, &e.path)?;
-        written.push(e.clone());
+const STATE_FILE: &str = ".hmb-sync-state.json";
+
+/// Size and modification time of a file, to reuse a hash when the file did not change.
+type Stat = (u64, u128);
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+struct Known {
+    /// FNV-1a 64 of the content, hex – both sides had exactly this content after the last sync
+    hash: String,
+    #[serde(default)]
+    local: Stat,
+    #[serde(default)]
+    remote: Stat,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct State {
+    sync_dir: PathBuf,
+    files: BTreeMap<String, Known>,
+}
+
+fn state_path(cfg: &Config) -> PathBuf {
+    cfg.meta_dir().join(STATE_FILE)
+}
+
+/// The remembered state; empty when it belongs to another sync folder.
+fn load_state(cfg: &Config) -> State {
+    let st: State = fs::read_to_string(state_path(cfg))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if canon(&st.sync_dir) != canon(&cfg.sync_dir) {
+        return State::default();
+    }
+    st
+}
+
+fn save_state(cfg: &Config, st: &State) -> Result<(), String> {
+    let text = serde_json::to_string(st).map_err(|e| e.to_string())?;
+    fs::write(state_path(cfg), text).map_err(|e| e.to_string())
+}
+
+fn fnv(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn stat_of(p: &Path) -> Option<Stat> {
+    let m = fs::metadata(p).ok()?;
+    let t = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((m.len(), t))
+}
+
+/// All files below `root` (relative paths with `/`), without hidden files and nested copies.
+fn scan(root: &Path, names: &BTreeSet<String>) -> BTreeMap<String, Stat> {
+    fn go(d: &Path, prefix: &str, names: &BTreeSet<String>, out: &mut BTreeMap<String, Stat>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with('.') {
+                continue;
+            }
+            let rel = format!("{prefix}{n}");
+            let p = e.path();
+            if p.is_dir() {
+                if strip_nest(&format!("{rel}/"), names).is_some() {
+                    continue; // `content/…` inside the content folder: left to the repair
+                }
+                go(&p, &format!("{rel}/"), names, out);
+            } else if let Some(st) = stat_of(&p) {
+                out.insert(rel, st);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    go(root, "", names, &mut out);
+    out
+}
+
+/// Hash of a file, reusing the remembered one when size and time are unchanged.
+fn hash_of(root: &Path, rel: &str, stat: Stat, known: Option<&Known>, local: bool) -> Option<String> {
+    if let Some(k) = known {
+        let s = if local { k.local } else { k.remote };
+        if s == stat && s != (0, 0) {
+            return Some(k.hash.clone());
+        }
+    }
+    fs::read(root.join(rel)).ok().map(|b| fnv(&b))
+}
+
+fn copy_file(from_root: &Path, to_root: &Path, rel: &str) -> Result<(), String> {
+    let (src, dst) = (from_root.join(rel), to_root.join(rel));
+    if let Some(d) = dst.parent() {
+        fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    fs::copy(&src, &dst).map_err(|e| format!("{}: {e}", src.display()))?;
+    Ok(())
+}
+
+fn delete_file(root: &Path, rel: &str) -> Result<(), String> {
+    let p = root.join(rel);
+    match fs::remove_file(&p) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    }
+    if let Some(d) = p.parent() {
+        let _ = fs::remove_file(d.join(".DS_Store"));
+        if fs::remove_dir(d).is_ok() {
+            prune_empty(d, root);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    /// copy from the sync folder into the app
+    In,
+    /// copy from the app into the sync folder
+    Out,
+    /// deleted in the sync folder -> delete in the app
+    DelIn,
+    /// deleted in the app -> delete in the sync folder
+    DelOut,
+}
+
+/// The article folder a file belongs to: the nearest folder (on either side) with an index.md.
+fn article_of(rel: &str, roots: [&Path; 2]) -> Option<String> {
+    let mut d = Path::new(rel).parent();
+    while let Some(dir) = d {
+        let s = dir.to_string_lossy().to_string();
+        if s.is_empty() {
+            return None;
+        }
+        if roots.iter().any(|r| r.join(&s).join("index.md").exists()) || rel == format!("{s}/index.md") {
+            return Some(s);
+        }
+        d = dir.parent();
+    }
+    None
+}
+
+fn news_entry(cfg: &Config, root: &Path, dir: &str, action: &str) -> TxEntry {
+    let (id, title) = fs::read_to_string(root.join(dir).join("index.md"))
+        .map(|t| {
+            let a = store::parse_article(&t, &format!("{}{dir}", cfg.root_prefix()), cfg);
+            (a.id, a.title)
+        })
+        .unwrap_or_else(|_| (dir.replace('/', "-"), dir.rsplit('/').next().unwrap_or(dir).to_string()));
+    TxEntry {
+        time: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+        id,
+        action: action.into(),
+        path: dir.into(),
+        title,
+        client: "Sync-Ordner".into(),
+    }
+}
+
+fn run(cfg: &Config, full: bool) -> Result<SyncResult, String> {
+    let (local, remote) = check(cfg)?;
+    let mut log = migrate_layout(cfg);
+    let names = nest_names(cfg);
+    let old = if full { State::default() } else { load_state(cfg) };
+    let here = scan(&local, &names);
+    let there = scan(&remote, &names);
+
+    // a whole side gone empty is a missing drive or a mistake, never "delete everything"
+    if !old.files.is_empty() && (here.is_empty() || there.is_empty()) {
+        let which = if here.is_empty() { local.display() } else { remote.display() };
+        return Err(format!(
+            "{which} ist leer, beim letzten Abgleich waren dort {} Dateien. Es wurde nichts gelöscht. Wenn das so gewollt ist: Vollsynchronisierung (löscht nie).",
+            old.files.len()
+        ));
     }
 
-    let here = store::article_dirs(&local);
-    let there = store::article_dirs(&remote);
-    let mut imported = Vec::new();
-    let (mut n_in, mut n_out) = (0, 0);
-    for dir in here.union(&there) {
-        let (l, r) = (local.join(dir), remote.join(dir));
-        match (here.contains(dir), there.contains(dir)) {
-            (false, true) => {
-                mirror(&r, &l)?;
-                imported.push(entry_for(&remote, dir, "created", cfg, "Sync-Ordner"));
-                n_in += 1;
+    let all: BTreeSet<&String> = here.keys().chain(there.keys()).chain(old.files.keys()).collect();
+    let mut plan: Vec<(String, Op)> = Vec::new();
+    let mut new_state = State { sync_dir: cfg.sync_dir.clone(), files: BTreeMap::new() };
+    let mut conflicts = 0;
+    for rel in all {
+        let known = old.files.get(rel);
+        let lh = here.get(rel).and_then(|s| hash_of(&local, rel, *s, known, true));
+        let rh = there.get(rel).and_then(|s| hash_of(&remote, rel, *s, known, false));
+        let was = known.map(|k| k.hash.as_str());
+        let op = match (&lh, &rh) {
+            (Some(l), Some(r)) if l == r => {
+                new_state.files.insert(rel.clone(), Known { hash: l.clone(), local: here[rel], remote: there[rel] });
+                None
             }
-            (true, false) => {
-                mirror(&l, &r)?;
-                written.push(entry_for(&local, dir, "created", cfg, &cfg.client));
-                n_out += 1;
+            (Some(_), Some(r)) if was == Some(r.as_str()) => Some(Op::Out), // only the app changed it
+            (Some(l), Some(_)) if was == Some(l.as_str()) => Some(Op::In),  // only the sync folder changed it
+            (Some(_), Some(_)) => {
+                conflicts += 1;
+                Some(if here[rel].1 >= there[rel].1 { Op::Out } else { Op::In })
             }
-            _ => {
-                if same_dir(&l, &r) {
-                    continue;
+            (Some(l), None) if was == Some(l.as_str()) => Some(Op::DelIn),
+            (Some(_), None) => Some(Op::Out),
+            (None, Some(r)) if was == Some(r.as_str()) => Some(Op::DelOut),
+            (None, Some(_)) => Some(Op::In),
+            (None, None) => None,
+        };
+        if let Some(op) = op {
+            plan.push((rel.clone(), op));
+        }
+    }
+
+    let dels = plan.iter().filter(|(_, o)| matches!(o, Op::DelIn | Op::DelOut)).count();
+    if dels > 20 && dels * 2 > old.files.len() {
+        return Err(format!(
+            "Der Abgleich würde {dels} von {} Dateien löschen – das sieht nach einem Versehen aus. Es wurde nichts geändert. Mit der Vollsynchronisierung wird nichts gelöscht.",
+            old.files.len()
+        ));
+    }
+
+    // what is new for the person: per article folder, from the sync folder's point of view
+    let mut news: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut out_dirs: BTreeSet<String> = BTreeSet::new();
+    for (rel, op) in &plan {
+        let is_index = rel == "index.md" || rel.ends_with("/index.md");
+        let Some(dir) = article_of(rel, [&local, &remote]) else { continue };
+        match op {
+            Op::In | Op::DelIn => {
+                let action = match (op, is_index) {
+                    (Op::In, true) if !here.contains_key(rel) => "created",
+                    (Op::DelIn, true) => "deleted",
+                    _ => "updated",
+                };
+                let e = news.entry(dir).or_insert(action);
+                if action != "updated" {
+                    *e = action;
                 }
-                if pending_dirs.contains(dir) || modified(&l) >= modified(&r) {
-                    mirror(&l, &r)?;
-                    written.push(entry_for(&local, dir, "updated", cfg, &cfg.client));
-                    n_out += 1;
-                } else {
-                    mirror(&r, &l)?;
-                    imported.push(entry_for(&remote, dir, "updated", cfg, "Sync-Ordner"));
-                    n_in += 1;
-                }
+            }
+            Op::Out | Op::DelOut => {
+                out_dirs.insert(dir);
             }
         }
     }
 
-    let mut log = moved;
-    log.push(format!(
-        "Vollsynchronisierung: {} Artikel in der App, {} im Sync-Ordner – {n_in} geholt, {n_out} geschrieben.",
-        here.len(),
-        there.len()
-    ));
-    let rmeta = store::meta_of(&remote);
-    let mut files = store::list_tx_files(&rmeta);
-    if !written.is_empty() {
-        let name = store::write_tx_file(&rmeta, &cfg.client, &written)?;
-        log.push(format!("Transaktionsdatei geschrieben: {name}"));
-        files = store::list_tx_files(&rmeta);
+    let (mut n_in, mut n_out, mut n_del_in, mut n_del_out) = (0, 0, 0, 0);
+    for (rel, op) in &plan {
+        match op {
+            Op::In => {
+                copy_file(&remote, &local, rel)?;
+                n_in += 1;
+            }
+            Op::Out => {
+                copy_file(&local, &remote, rel)?;
+                n_out += 1;
+            }
+            Op::DelIn => {
+                delete_file(&local, rel)?;
+                n_del_in += 1;
+            }
+            Op::DelOut => {
+                delete_file(&remote, rel)?;
+                n_del_out += 1;
+            }
+        }
+        if matches!(op, Op::In | Op::Out) {
+            if let (Some(l), Some(r)) = (stat_of(&local.join(rel)), stat_of(&remote.join(rel))) {
+                let hash = fs::read(local.join(rel)).map(|b| fnv(&b)).unwrap_or_default();
+                new_state.files.insert(rel.clone(), Known { hash, local: l, remote: r });
+            }
+        }
     }
-    // everything that exists so far counts as processed
-    let last_tx = files.last().map(|(s, _)| s.clone()).unwrap_or_default();
-    let last_tx_files = files.iter().filter(|(s, _)| *s == last_tx).map(|(_, n)| n.clone()).collect();
+    save_state(cfg, &new_state)?;
+
+    let imported: Vec<TxEntry> = news
+        .iter()
+        .map(|(dir, action)| {
+            let root = if *action == "deleted" { &remote } else { &local };
+            news_entry(cfg, root, dir, action)
+        })
+        .collect();
+    log.push(format!(
+        "{} Dateien verglichen: {n_in} geholt, {n_out} geschrieben, {} gelöscht ({} Artikel neu/geändert aus dem Sync-Ordner, {} hinübergeschrieben).",
+        here.len().max(there.len()),
+        n_del_in + n_del_out,
+        imported.len(),
+        out_dirs.len()
+    ));
+    if conflicts > 0 {
+        log.push(format!("{conflicts} Datei(en) auf beiden Seiten geändert – die neuere Fassung gewinnt."));
+    }
+    if full {
+        log.push("Vollsynchronisierung: nichts gelöscht.".into());
+    }
     store::save_pending(&cfg.meta_dir(), &[])?;
     merge_extras(cfg);
-
-    Ok(SyncResult { log, imported, last_tx, last_tx_files })
+    Ok(SyncResult { log, imported })
 }
 
 // ---------------------------------------------------------------- tidying up older layouts
@@ -834,17 +922,96 @@ mod tests {
         let arts = store::load_articles(&good);
         assert_eq!(arts.len(), after.len());
 
-        // a new local article goes into the blog with a transaction file
+        // a new local article goes into the blog
         let mut a = store::new_article(&good, "Neu aus der App", "shorts");
         a.body = "Hallo".into();
         store::save_article(&good, &a).unwrap();
-        store::log_tx(&good, &a, "created").unwrap();
-        let good2 = Config { last_tx: r.last_tx.clone(), last_tx_files: r.last_tx_files.clone(), ..good.clone() };
-        let r2 = sync(&good2).unwrap();
+        let r2 = sync(&good).unwrap();
         println!("{}", r2.log.join("\n"));
         assert!(base.join("content/shorts/neu-aus-der-app/index.md").exists());
-        let tx = store::read_tx_file(&base, r2.last_tx_files.last().unwrap()).unwrap();
-        assert_eq!(tx.entries[0].path, "shorts/neu-aus-der-app");
+    }
+}
+
+#[cfg(test)]
+mod file_sync_tests {
+    use super::*;
+
+    fn setup(name: &str) -> (PathBuf, PathBuf, PathBuf, Config) {
+        let t = std::env::temp_dir().join(format!("hmb-fsync-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        let (data, blog) = (t.join("app"), t.join("site/content/post"));
+        fs::create_dir_all(data.join("post")).unwrap();
+        fs::create_dir_all(&blog).unwrap();
+        fs::write(t.join("site/hugo.toml"), "x").unwrap();
+        let cfg = Config {
+            data_dir: data.clone(),
+            content_subdir: "post".into(),
+            layout: store::Layout::Dated,
+            sync_dir: blog.clone(),
+            client: "t".into(),
+            ..Default::default()
+        };
+        (t, data.join("post"), blog, cfg)
+    }
+
+    fn w(p: &Path, s: &str) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, s).unwrap();
+    }
+
+    #[test]
+    fn hand_added_pdf_is_kept_and_deletions_only_when_known() {
+        let (t, app, blog, cfg) = setup("pdf");
+        let art = "2026/12/18/ai-usage";
+        w(&app.join(art).join("index.md"), "---\ntitle: AI\n---\nText\n");
+        let r = sync(&cfg).unwrap();
+        println!("{}", r.log.join("\n"));
+        assert!(blog.join(art).join("index.md").exists());
+
+        // a PDF is put next to the article in the blog by hand, the app changes the text
+        w(&blog.join(art).join("AWS_News.pdf"), "%PDF-1.4 x");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        w(&app.join(art).join("index.md"), "---\ntitle: AI\n---\nText geändert\n");
+        let r = sync(&cfg).unwrap();
+        println!("{}", r.log.join("\n"));
+        assert!(blog.join(art).join("AWS_News.pdf").exists(), "hand-added PDF must survive");
+        assert!(app.join(art).join("AWS_News.pdf").exists(), "and is fetched into the app");
+        assert!(fs::read_to_string(blog.join(art).join("index.md")).unwrap().contains("geändert"));
+        assert_eq!(r.imported.len(), 1, "the PDF counts as news for the article");
+        assert!(!t.join("site/transactions").exists(), "no transaction files any more");
+
+        // a change in the blog comes into the app
+        w(&blog.join(art).join("index.md"), "---\ntitle: AI\n---\nim Blog bearbeitet\n");
+        sync(&cfg).unwrap();
+        assert!(fs::read_to_string(app.join(art).join("index.md")).unwrap().contains("im Blog"));
+
+        // deleting the PDF in the app (it was synced before) deletes it in the blog too
+        fs::remove_file(app.join(art).join("AWS_News.pdf")).unwrap();
+        sync(&cfg).unwrap();
+        assert!(!blog.join(art).join("AWS_News.pdf").exists());
+
+        // deleting the article in the blog removes it from the app, folders tidied up
+        fs::remove_dir_all(blog.join("2026")).unwrap();
+        w(&blog.join("2026/12/19/other/index.md"), "---\ntitle: Other\n---\n");
+        let r = sync(&cfg).unwrap();
+        println!("{}", r.log.join("\n"));
+        assert!(!app.join(art).exists());
+        assert!(app.join("2026/12/19/other/index.md").exists());
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn empty_side_never_wipes_the_other() {
+        let (t, app, blog, cfg) = setup("empty");
+        w(&app.join("2026/12/18/a/index.md"), "---\ntitle: A\n---\n");
+        sync(&cfg).unwrap();
+        fs::remove_dir_all(blog.join("2026")).unwrap();
+        assert!(sync(&cfg).is_err(), "an emptied sync folder must not delete the app's articles");
+        assert!(app.join("2026/12/18/a/index.md").exists());
+        // full sync never deletes: it writes the article back
+        full_sync(&cfg).unwrap();
+        assert!(blog.join("2026/12/18/a/index.md").exists());
+        let _ = fs::remove_dir_all(&t);
     }
 }
 
@@ -987,13 +1154,13 @@ mod migrate_synthetic_tests {
         assert!(t.join("site/snippets.json").exists());
         assert!(!app.join("transactions/2026").exists() && !app.join("transactions/pending.json").exists());
         assert!(blog.join("aws/x/index.md").exists());
-        // a sync now writes its transaction file next to the blog's content folder
+        // a sync copies the files directly and writes no transaction file
         let a = store::load_articles(&cfg).into_iter().next().unwrap();
         store::log_tx(&cfg, &a, "updated").unwrap();
         let r = sync(&cfg).unwrap();
         println!("{}", r.log.join("\n"));
         assert!(blog.join("b/y/index.md").exists());
-        assert_eq!(fs::read_dir(t.join("site/transactions")).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(t.join("site/transactions")).unwrap().count(), 1, "old files kept, none added");
         let _ = fs::remove_dir_all(&t);
     }
 }

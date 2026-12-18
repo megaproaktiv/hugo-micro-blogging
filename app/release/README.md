@@ -17,6 +17,18 @@ erneut ausführen.
 **Auch für Intel-Macs (Universal):** einmalig `rustup target add x86_64-apple-darwin`, danach baut das
 Skript automatisch ein Universal-DMG (`…-macos-universal.dmg`).
 
+## 1b. Windows-ZIP bauen (auf dem Mac)
+
+Einmalig: `rustup target add x86_64-pc-windows-gnu` und `brew install mingw-w64`. Dann:
+
+```sh
+./release/make-windows.sh
+```
+
+Ergebnis in `dist/`: `hmb-<version>-windows-x86_64.zip` (Ordner mit `hmb.exe`, `LIESMICH.txt`,
+`changelog.md`) und `.sha256`. Das Programm trägt das µ-Symbol und die Versionsnummer (`build.rs`).
+Es ist nicht signiert; Windows SmartScreen fragt beim ersten Start einmal nach.
+
 ## 2. Auf GitHub veröffentlichen
 
 Im Browser: Repository › **Releases** › **Draft a new release** › Tag `v0.1.0` anlegen › DMG und
@@ -25,9 +37,10 @@ Im Browser: Repository › **Releases** › **Draft a new release** › Tag `v0.
 Oder im Terminal mit der GitHub-CLI:
 
 ```sh
-gh release create v0.1.0 \
-  dist/hmb-0.1.0-macos-arm64.dmg dist/hmb-0.1.0-macos-arm64.dmg.sha256 \
-  --title "hmb 0.1.0" --notes-file release/NOTES-0.1.0.md
+env -u GITHUB_TOKEN gh release create vX.Y.Z \
+  dist/hmb-X.Y.Z-macos-universal.dmg dist/hmb-X.Y.Z-macos-universal.dmg.sha256 \
+  dist/hmb-X.Y.Z-windows-x86_64.zip dist/hmb-X.Y.Z-windows-x86_64.zip.sha256 \
+  --title "hmb X.Y.Z" --notes-file release/NOTES-X.Y.Z.md --latest
 ```
 
 ## 3. Signatur und erster Start

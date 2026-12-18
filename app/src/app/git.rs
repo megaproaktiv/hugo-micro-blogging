@@ -173,7 +173,7 @@ impl HmbApp {
                             }
                         });
                         if ui
-                            .checkbox(&mut self.cfg.git_blog_only, "Nur Blog-Inhalte (content, transactions, Snippets, Tags)")
+                            .checkbox(&mut self.cfg.git_blog_only, "Nur Blog-Inhalte (content, Snippets, Tags)")
                             .on_hover_text("Ausgeschaltet: alle Änderungen im Repository werden committet")
                             .changed()
                         {
@@ -254,7 +254,7 @@ impl HmbApp {
                             if !st.other.is_empty() {
                                 ui.label(
                                     RichText::new(format!(
-                                        "+ {} weitere Datei(en): Transaktionen, Snippets, Tags",
+                                        "+ {} weitere Datei(en): Snippets, Tags u. a.",
                                         st.other.len()
                                     ))
                                     .small()

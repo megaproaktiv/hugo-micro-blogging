@@ -102,7 +102,12 @@ impl HmbApp {
         if !p.mcp_enabled {
             return ("aus".into(), MUTED);
         }
-        let rights = if p.mcp_write { "lesen und schreiben" } else { "nur lesen" };
+        let rights = match (p.mcp_write, p.mcp_git) {
+            (true, true) => "lesen, schreiben, veröffentlichen",
+            (true, false) => "lesen und schreiben",
+            (false, true) => "lesen und git pull",
+            (false, false) => "nur lesen",
+        };
         match (&self.mcp_server, &self.mcp_server_err) {
             (Some(s), _) => (format!("✔ aktiv ({rights}) – horcht auf {}", mcp_http::url(s.port)), OK),
             (None, Some(e)) if p.mcp_http => (format!("⚠ {e}"), WARN),
@@ -150,7 +155,7 @@ impl HmbApp {
                 egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
                     ui.label(
                         RichText::new(
-                            "Mit dem MCP-Server können KI-Assistenten wie Claude Code oder Kiro deine Einträge lesen, nach Tags suchen und – wenn du es erlaubst – neue Einträge und Snippets anlegen.",
+                            "Mit dem MCP-Server können KI-Assistenten wie Claude Code oder Kiro deine Einträge lesen, nach Tags suchen und – wenn du es erlaubst – Einträge schreiben, Bilder hochladen, synchronisieren und den Blog veröffentlichen.",
                         )
                         .color(INK),
                     );
@@ -161,7 +166,11 @@ impl HmbApp {
                         .changed();
                     ui.add_enabled_ui(p.mcp_enabled, |ui| {
                         changed |= ui
-                            .checkbox(&mut p.mcp_write, "Schreiben erlauben (Einträge anlegen und ändern, Snippets speichern)")
+                            .checkbox(&mut p.mcp_write, "Schreiben erlauben (Einträge anlegen, ändern, löschen, Bilder, Tags, Snippets, Synchronisieren)")
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut p.mcp_git, "Git und Veröffentlichen erlauben (git pull, commit und push mit deiner Git-Anmeldung)")
+                            .on_hover_text("Veröffentlichen schickt Einträge über Git ins Repository deines Blogs – sie sind danach öffentlich, sobald die Seite neu gebaut wird.")
                             .changed();
                         ui.horizontal(|ui| {
                             changed |= ui
@@ -185,7 +194,7 @@ impl HmbApp {
                         );
                     });
                     ui.label(
-                        RichText::new("Nur dieser Rechner kann sich verbinden (127.0.0.1). Schalter gelten sofort, auch für schon verbundene Assistenten. Jede Änderung wird wie in der App als Transaktion vermerkt und beim nächsten Synchronisieren übertragen.")
+                        RichText::new("Nur dieser Rechner kann sich verbinden (127.0.0.1). Schalter gelten sofort, auch für schon verbundene Assistenten. Jede Änderung landet wie in der App beim nächsten Synchronisieren im Blog.")
                             .small()
                             .color(MUTED),
                     );
@@ -248,11 +257,11 @@ impl HmbApp {
 
                     ui.separator();
                     ui.label(
-                        RichText::new("Werkzeuge: list_entries, get_entry, list_tags, list_snippets, list_profiles · mit Schreibrecht: create_entry, update_entry, add_snippet")
+                        RichText::new("Werkzeuge: list_entries, get_entry, list_tags, list_snippets, list_profiles, sync_status, git_status · mit Schreibrecht: create_entry, update_entry, add_image, delete_entry, set_tag_parent, add_snippet, sync · mit Git: git_pull, publish (braucht auch Schreibrecht). Anleitung: doc/MCP.md")
                             .small()
                             .color(MUTED),
                     );
-                    if !self.mcp_via_url && !Path::new(&exe).starts_with("/Applications") {
+                    if cfg!(target_os = "macos") && !self.mcp_via_url && !Path::new(&exe).starts_with("/Applications") {
                         ui.label(
                             RichText::new(format!("⚠ hmb läuft gerade nicht aus „Programme“ ({exe}). Nach dem Installieren hier erneut kopieren bzw. eintragen."))
                                 .small()
@@ -270,6 +279,7 @@ impl HmbApp {
         if changed {
             if !self.profiles.mcp_enabled {
                 self.profiles.mcp_write = false;
+                self.profiles.mcp_git = false;
             }
             if self.profiles.mcp_http {
                 self.mcp_via_url = true;

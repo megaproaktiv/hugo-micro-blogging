@@ -40,8 +40,6 @@ fn main() -> eframe::Result<()> {
                 for e in &r.imported {
                     println!("  {} {} ({})", e.action, e.path, e.client);
                 }
-                cfg.last_tx = r.last_tx;
-                cfg.last_tx_files = r.last_tx_files;
                 cfg.last_sync = Some(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
                 let _ = store::save_config(&cfg);
                 std::process::exit(0);

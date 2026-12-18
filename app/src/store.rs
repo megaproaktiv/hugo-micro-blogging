@@ -59,10 +59,6 @@ pub struct Config {
     pub author: String,
     /// Second local folder to sync with (e.g. the content folder of the Hugo blog).
     pub sync_dir: PathBuf,
-    /// Stamp `YYYY-MM-dd-HH-mm` of the last processed transaction file …
-    pub last_tx: String,
-    /// … and the files with exactly that stamp that were already processed.
-    pub last_tx_files: Vec<String>,
     pub client: String,
     /// RFC 3339 time of the last successful sync.
     pub last_sync: Option<String>,
@@ -87,8 +83,6 @@ impl Default for Config {
             image_width: 600,
             author: String::new(),
             sync_dir: PathBuf::new(),
-            last_tx: String::new(),
-            last_tx_files: Vec::new(),
             client: default_client_name(),
             last_sync: None,
             git_repo: PathBuf::new(),
@@ -121,6 +115,8 @@ pub struct Profiles {
     pub mcp_enabled: bool,
     /// … and may create and change entries and snippets only when this is on, too.
     pub mcp_write: bool,
+    /// … and may run git (pull, commit, push = publish) only when this is on, too.
+    pub mcp_git: bool,
     /// While the app runs, the MCP server also listens on http://127.0.0.1:<mcp_port>/mcp.
     pub mcp_http: bool,
     pub mcp_port: u16,
@@ -128,7 +124,7 @@ pub struct Profiles {
 
 impl Default for Profiles {
     fn default() -> Self {
-        Profiles { active: 0, profiles: vec![Config::default()], mcp_enabled: false, mcp_write: false, mcp_http: true, mcp_port: DEFAULT_MCP_PORT }
+        Profiles { active: 0, profiles: vec![Config::default()], mcp_enabled: false, mcp_write: false, mcp_git: false, mcp_http: true, mcp_port: DEFAULT_MCP_PORT }
     }
 }
 
@@ -310,9 +306,63 @@ pub fn save_config(cfg: &Config) -> Result<(), String> {
     save_profiles(&p)
 }
 
+/// Notes the time of a sync that ran outside the window (command line, MCP).
+/// Only the profile titled `title` changes; the app picks it up from disk.
+pub fn record_sync(title: &str) -> Result<(), String> {
+    let mut p = load_profiles();
+    let Some(c) = p.profiles.iter_mut().find(|c| c.title == title) else {
+        return Err(format!("Profil „{title}“ nicht gefunden."));
+    };
+    c.last_sync = Some(Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
+    save_profiles(&p)
+}
+
 // ---------------------------------------------------------------- articles
 
 pub const MORE: &str = "<!--more-->";
+
+/// The only categories that can be picked (shown capitalised, stored lower-case like the blogs do).
+pub const CATEGORIES: [&str; 5] = ["aws", "development", "connect", "testing", "tools"];
+
+/// "aws" -> "Aws"
+pub fn category_label(c: &str) -> String {
+    let mut ch = c.chars();
+    match ch.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + ch.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Lower-case, without quotes; a known category is returned in its stored spelling.
+pub fn normalize_category(c: &str) -> String {
+    c.trim().trim_matches(['"', '\'']).trim().to_lowercase()
+}
+
+pub fn normalize_categories(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in list {
+        let c = normalize_category(c);
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `categories: aws` and `categories: [aws, tools]` are both accepted.
+fn de_string_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v: serde_yaml::Value = Deserialize::deserialize(d)?;
+    let one = |v: &serde_yaml::Value| match v {
+        serde_yaml::Value::String(s) => Some(s.clone()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        serde_yaml::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    };
+    Ok(match &v {
+        serde_yaml::Value::Sequence(seq) => seq.iter().filter_map(one).collect(),
+        other => one(other).into_iter().collect(),
+    })
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -323,6 +373,9 @@ pub struct FrontMatter {
     pub id: String,
     pub draft: bool,
     pub tags: Vec<String>,
+    /// Hugo categories; only the fixed list `CATEGORIES` can be picked in the app
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "de_string_list")]
+    pub categories: Vec<String>,
     #[serde(rename = "abstract", skip_serializing_if = "String::is_empty")]
     pub abstract_: String,
     /// every other frontmatter field (categories, author, toc, weight …) is kept as it is
@@ -339,6 +392,7 @@ pub struct Article {
     /// Local time, edited as `YYYY-MM-DD HH:MM`.
     pub date: NaiveDateTime,
     pub tags: Vec<String>,
+    pub categories: Vec<String>,
     pub abstract_: String,
     pub body: String,
     pub draft: bool,
@@ -362,6 +416,7 @@ impl Article {
             id: self.id.clone(),
             draft: self.draft,
             tags: self.tags.clone(),
+            categories: self.categories.clone(),
             abstract_: if in_front { self.abstract_.trim().to_string() } else { String::new() },
             extra: self.extra.clone(),
         };
@@ -444,6 +499,7 @@ pub fn parse_article(text: &str, rel_dir: &str, cfg: &Config) -> Article {
         title: fm.title,
         date,
         tags: normalize_tags(&fm.tags),
+        categories: normalize_categories(&fm.categories),
         abstract_,
         body,
         draft: fm.draft,
@@ -582,6 +638,7 @@ pub fn new_article(cfg: &Config, title: &str, section: &str) -> Article {
         title: title.to_string(),
         date: now,
         tags: vec![],
+        categories: vec![],
         abstract_: String::new(),
         body: String::new(),
         draft: false,
@@ -643,29 +700,76 @@ pub fn add_image(cfg: &Config, a: &Article, src: &Path) -> Result<String, String
     if !is_image(src) {
         return Err(format!("{} ist kein Bild (png, jpg, gif, webp, svg)", src.display()));
     }
+    let bytes = fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+    let name = src.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    add_image_bytes(cfg, a, &name, &bytes)
+}
+
+pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+
+/// Do the bytes really hold a picture of the kind the file name says?
+pub fn looks_like_image(name: &str, bytes: &[u8]) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "svg" {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_lowercase();
+        return head.contains("<svg");
+    }
+    image::guess_format(bytes).is_ok()
+}
+
+/// Stores image bytes as `name` (made safe) in the article's folder; the same picture again is reused.
+pub fn add_image_bytes(cfg: &Config, a: &Article, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let p = Path::new(name);
+    if !is_image(p) {
+        return Err(format!("{name} ist kein Bild (png, jpg, gif, webp, svg)"));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(format!("Das Bild ist größer als {} MB.", MAX_IMAGE_BYTES / 1024 / 1024));
+    }
+    if !looks_like_image(name, bytes) {
+        return Err(format!("{name} enthält kein lesbares Bild."));
+    }
     let dir = a.dir(&cfg.data_dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let ext = src
+    let ext = p
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_else(|| "png".into());
-    let stem = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let mut base = slugify(&stem, 50);
     if base.is_empty() {
         base = "bild".into();
     }
-    let mut name = format!("{base}.{ext}");
+    let mut file = format!("{base}.{ext}");
     let mut n = 2;
-    while dir.join(&name).exists() {
+    while dir.join(&file).exists() {
         // the same picture again? then reuse it
-        if fs::read(dir.join(&name)).ok() == fs::read(src).ok() {
-            return Ok(name);
+        if fs::read(dir.join(&file)).ok().as_deref() == Some(bytes) {
+            return Ok(file);
         }
-        name = format!("{base}-{n}.{ext}");
+        file = format!("{base}-{n}.{ext}");
         n += 1;
     }
-    fs::copy(src, dir.join(&name)).map_err(|e| e.to_string())?;
-    Ok(name)
+    fs::write(dir.join(&file), bytes).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Picture files in the article's folder.
+pub fn article_images(cfg: &Config, a: &Article) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(a.dir(&cfg.data_dir))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_image(p))
+                .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
 }
 
 /// The Markdown (or Hugo shortcode) for an image file in the article's folder.
@@ -882,15 +986,6 @@ impl TxEntry {
     }
 }
 
-/// Contents of one `transaction-YYYY-MM-dd-HH-mm.json`.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TxFile {
-    pub created: String,
-    pub client: String,
-    pub entries: Vec<TxEntry>,
-}
-
 /// The level of a content folder: its parent (transactions etc. live there).
 pub fn meta_of(content: &Path) -> PathBuf {
     // inside a Hugo site (also for a sub folder like content/post): next to its content folder
@@ -984,52 +1079,6 @@ pub fn tx_stamp(file_name: &str) -> Option<String> {
         }
     });
     ok.then(|| stamp.to_string())
-}
-
-/// All transaction files in `<meta>/transactions/` (flat, no sub folders), sorted by (stamp, name).
-pub fn list_tx_files(base: &Path) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = fs::read_dir(base.join(TX_DIR))
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().to_string();
-                    tx_stamp(&name).map(|s| (s, name))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    out.sort();
-    out
-}
-
-pub fn read_tx_file(base: &Path, name: &str) -> Option<TxFile> {
-    fs::read_to_string(base.join(TX_DIR).join(name))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-}
-
-/// Writes a new transaction file into `base/transactions/` and returns its name.
-pub fn write_tx_file(base: &Path, client: &str, entries: &[TxEntry]) -> Result<String, String> {
-    let now = Local::now();
-    let stamp = now.format("%Y-%m-%d-%H-%M").to_string();
-    let dir = base.join(TX_DIR);
-    let mut name = format!("transaction-{stamp}.json");
-    let mut n = 2;
-    while dir.join(&name).exists() {
-        name = if n == 2 {
-            format!("transaction-{stamp}-{client}.json")
-        } else {
-            format!("transaction-{stamp}-{client}-{n}.json")
-        };
-        n += 1;
-    }
-    let f = TxFile {
-        created: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-        client: client.to_string(),
-        entries: entries.to_vec(),
-    };
-    write_json(&dir.join(&name), &f)?;
-    Ok(name)
 }
 
 fn write_json<T: Serialize>(f: &Path, v: &T) -> Result<(), String> {
@@ -1211,6 +1260,7 @@ pub fn write_demo(cfg: &Config) {
             title: title.into(),
             date: d,
             tags: tags.iter().map(|s| s.to_string()).collect(),
+            categories: vec![],
             abstract_: abs.into(),
             body: body.into(),
             draft: false,
@@ -1283,6 +1333,34 @@ mod hugo_tests {
 }
 
 #[cfg(test)]
+mod category_tests {
+    use super::*;
+
+    #[test]
+    fn categories_are_read_in_any_form_and_written_lower_case() {
+        let cfg = Config::default();
+        for (fm, want) in [
+            ("categories: [AWS]", vec!["aws"]),
+            ("categories: [\"aws\", \"sap\"]", vec!["aws", "sap"]),
+            ("categories: aws", vec!["aws"]),
+            ("categories:\n  - Development\n  - Tools", vec!["development", "tools"]),
+            ("", vec![]),
+        ] {
+            let a = parse_article(&format!("---\ntitle: T\n{fm}\n---\nx\n"), "post/2026/12/18/t", &cfg);
+            assert_eq!(a.categories, want, "{fm}");
+            assert!(!a.extra.contains_key("categories"));
+        }
+        let mut a = parse_article("---\ntitle: T\nauthor: X\n---\nx\n", "post/2026/12/18/t", &cfg);
+        assert!(!a.to_markdown(Layout::Dated).contains("categories"), "no empty categories line");
+        a.categories = vec!["aws".into(), "testing".into()];
+        let md = a.to_markdown(Layout::Dated);
+        assert!(md.contains("categories:\n- aws\n- testing\n"), "{md}");
+        assert!(md.contains("author: X"));
+        assert_eq!(category_label("aws"), "Aws");
+    }
+}
+
+#[cfg(test)]
 mod profile_tests {
     use super::*;
 
@@ -1294,7 +1372,7 @@ mod profile_tests {
         assert_eq!(p.active, 0);
         assert_eq!(p.active().title, DEFAULT_TITLE);
         assert_eq!(p.active().content_subdir, "post");
-        assert_eq!(p.active().last_tx, "2026-11-25-10-27", "sync state kept");
+        assert_eq!(p.active().client, "mac", "settings kept");
         assert!(p.active().git_blog_only);
     }
 

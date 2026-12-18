@@ -270,7 +270,7 @@ impl HmbApp {
                     ui.end_row();
                     ui.label("");
                     ui.label(
-                        RichText::new("Steht in den Transaktionsdateien, damit mehrere Rechner sauber abgleichen.")
+                        RichText::new("Kennzeichnet diesen Rechner (z. B. in Snippets).")
                             .small()
                             .color(MUTED),
                     );
@@ -279,32 +279,30 @@ impl HmbApp {
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "„Synchronisieren“ liest nur die neuen Transaktionsdateien (transaction-JJJJ-MM-TT-HH-mm.json) im Ordner „transactions“ neben dem Sync-Ordner – nie darin, damit Hugo sie nicht für Inhalt hält –, übernimmt die dort genannten Ordner und schreibt die eigenen Änderungen samt neuer Transaktionsdatei hinein. Git & Co. kümmern sich um den Sync-Ordner selbst.",
+                        "„Synchronisieren“ vergleicht die Dateien beider Ordner direkt: Neues wird in die andere Richtung kopiert, Geändertes übernommen (auf beiden Seiten geändert: die neuere Fassung gewinnt). Gelöscht wird nur, was beim letzten Abgleich auf beiden Seiten lag und seitdem auf einer Seite gelöscht wurde – von Hand hinzugefügte Dateien (z. B. ein PDF neben einem Artikel) bleiben immer erhalten. Es werden keine Transaktionsdateien mehr geschrieben. Git & Co. kümmern sich um den Sync-Ordner selbst.",
                     )
                     .small()
                     .color(MUTED),
                 );
-                let last = if self.cfg.last_tx.is_empty() {
-                    "noch keine".to_string()
-                } else {
-                    format!("{} ({} Datei(en))", self.cfg.last_tx, self.cfg.last_tx_files.len())
+                let last = match &self.cfg.last_sync {
+                    Some(t) => t.get(..16).unwrap_or(t).replace('T', " "),
+                    None => "noch nie".to_string(),
                 };
-                ui.label(RichText::new(format!("Zuletzt verarbeitete Transaktion: {last}")).small().color(MUTED));
+                ui.label(RichText::new(format!("Zuletzt abgeglichen: {last}")).small().color(MUTED));
                 ui.horizontal(|ui| {
                     if ui
                         .button("⟲  Vollsynchronisierung")
                         .on_hover_text(
-                            "Vergleicht alle Artikel in beiden Ordnern: Fehlendes wird geholt bzw. geschrieben, bei Unterschieden gewinnt die neuere Fassung.",
+                            "Vergleicht alle Dateien in beiden Ordnern, ohne sich auf den letzten Abgleich zu stützen: Fehlendes wird geholt bzw. geschrieben, bei Unterschieden gewinnt die neuere Fassung. Löscht nie etwas.",
                         )
                         .clicked()
                     {
                         full_sync = true;
                     }
-                    ui.label(RichText::new("durchsucht alle Artikel in beiden Ordnern").small().color(MUTED));
+                    ui.label(RichText::new("löscht nie – holt bzw. schreibt alles, was fehlt").small().color(MUTED));
                 });
                 // problems with the chosen folders, shown for what is typed right now
-                let mut check = self.settings_draft.clone();
-                check.last_tx.clear();
+                let check = self.settings_draft.clone();
                 if !check.sync_dir.as_os_str().is_empty() {
                     if let Some(problem) = sync::folder_problem(&check) {
                         ui.add_space(4.0);

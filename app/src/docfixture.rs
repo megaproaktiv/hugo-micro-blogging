@@ -25,6 +25,7 @@ fn article(cfg: &Config, rel: &str, title: &str, date: &str, tags: &[&str], abs:
         title: title.into(),
         date: d,
         tags: tags.iter().map(|s| s.to_string()).collect(),
+        categories: vec![],
         abstract_: abs.into(),
         body: body.into(),
         draft: false,
@@ -121,9 +122,7 @@ pub fn build(dir: &Path) -> Result<(), String> {
         ..Default::default()
     };
     fs::create_dir_all(&app_data).map_err(|e| e.to_string())?;
-    let r = sync::full_sync(&cfg)?;
-    cfg.last_tx = r.last_tx;
-    cfg.last_tx_files = r.last_tx_files;
+    sync::full_sync(&cfg)?;
     cfg.last_sync = Some("2026-11-22T18:00:00+01:00".into());
 
     // 3) snippets collected with the right-click menu
@@ -149,20 +148,11 @@ pub fn build(dir: &Path) -> Result<(), String> {
     sketch_png(&a.dir(&cfg.data_dir).join("skizze.png"));
     store::log_tx(&cfg, &a, "created")?;
 
-    // 5) meanwhile a second computer added an article to the blog and wrote a transaction file
+    // 5) meanwhile a second computer added an article to the blog (picked up by the next sync)
     let from_laptop = article(&blog_cfg, "lesen/buchtipp", "Buchtipp für den Winter", "2026-11-23 07:50", &["lesen"],
         "Ein dickes Buch, eine Kanne Tee und ein freier Sonntag – mehr braucht es nicht.",
         "Leseprobe folgt.\n");
     store::save_article(&blog_cfg, &from_laptop)?;
-    let entry = store::TxEntry {
-        time: "2026-11-23T07:55:00+01:00".into(),
-        id: from_laptop.id.clone(),
-        action: "created".into(),
-        path: blog_cfg.content_rel(&from_laptop.rel_dir),
-        title: from_laptop.title.clone(),
-        client: "laptop".into(),
-    };
-    store::write_tx_file(&blog, "laptop", &[entry])?;
 
     // the blog is a git repository with a remote; the last sync is committed, the laptop article not yet
     let remote = dir.join("server/blog.git");

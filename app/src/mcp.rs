@@ -4,9 +4,11 @@
 //! settings and folders as the app. Nothing is answered unless "MCP-Server aktivieren" is on in
 //! the app, and entries or snippets are only written when "Schreiben erlauben" is on as well.
 //! Both switches are read again on every call, so changing them in the app applies at once.
-//! Every write is noted as a transaction, exactly like a save in the app.
+//! Every write reaches the Hugo site with the next sync, exactly like a save in the app.
 
+use crate::gitops;
 use crate::store::{self, Article, Config, Ontology};
+use crate::sync;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
@@ -14,6 +16,7 @@ const SUPPORTED: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub const OFF_MSG: &str = "Der MCP-Server ist in hmb ausgeschaltet. In hmb: Einstellungen (⚙) › „MCP-Server …“ › „MCP-Server aktivieren“ einschalten.";
 pub const READONLY_MSG: &str = "Schreiben ist für den MCP-Server nicht erlaubt. In hmb: Einstellungen (⚙) › „MCP-Server …“ › „Schreiben erlauben“ einschalten.";
+pub const NOGIT_MSG: &str = "Git und Veröffentlichen sind für den MCP-Server nicht erlaubt. In hmb: Einstellungen (⚙) › „MCP-Server …“ › „Git und Veröffentlichen erlauben“ einschalten.";
 
 pub fn run() -> i32 {
     let stdin = std::io::stdin();
@@ -66,7 +69,7 @@ fn handle(msg: &Value) -> Option<Value> {
                 "protocolVersion": version,
                 "capabilities": {"tools": {"listChanged": false}},
                 "serverInfo": {"name": "hmb", "title": "hmb – Hugo Microblogger", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": "Microblog entries of hmb (Hugo Microblogger): Markdown articles with title, date, tags, abstract (max. 3 lines in the list) and body. Use list_entries to search by tags or text, get_entry to read one, create_entry/update_entry to write (only if the person allowed writing in hmb). Tags are lower-case, without '#'. Texts are usually German."
+                "instructions": "Microblog entries of hmb (Hugo Microblogger): Markdown articles with title, date, tags, abstract (max. 3 lines in the list) and body. Use list_entries to search by tags or text, get_entry to read one, create_entry/update_entry/add_image to write (only if the person allowed writing in hmb). Typical publishing flow: git_pull (fetch the blog repository and sync new entries in), create_entry, add_image, then publish (sync into the Hugo content folder, git commit and push; needs 'Git und Veröffentlichen erlauben'). Tags are lower-case, without '#'. Categories: only aws, development, connect, testing, tools. Texts are usually German."
             }))
         }
         "ping" => Ok(json!({})),
@@ -162,6 +165,7 @@ fn tools() -> Vec<Value> {
                 "abstract": {"type": "string", "description": "Short summary, at most 3 lines."},
                 "body": {"type": "string", "description": "Article in Markdown."},
                 "tags": {"type": "array", "items": {"type": "string"}},
+                "categories": {"type": "array", "items": {"type": "string", "enum": ["aws", "development", "connect", "testing", "tools"]}, "description": "Hugo categories; only these five exist."},
                 "draft": {"type": "boolean", "default": false},
                 "section": {"type": "string", "description": "Only for the sections layout, e.g. aws/lambda."},
                 "profile": profile_prop()
@@ -180,6 +184,7 @@ fn tools() -> Vec<Value> {
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Replaces all tags."},
                 "add_tags": {"type": "array", "items": {"type": "string"}},
                 "remove_tags": {"type": "array", "items": {"type": "string"}},
+                "categories": {"type": "array", "items": {"type": "string", "enum": ["aws", "development", "connect", "testing", "tools"]}, "description": "Hugo categories; replaces all categories; only these five exist."},
                 "draft": {"type": "boolean"},
                 "date": {"type": "string", "description": "e.g. 2026-12-07 09:30"},
                 "profile": profile_prop()
@@ -196,11 +201,95 @@ fn tools() -> Vec<Value> {
             }, "required": ["text"]},
             "annotations": rw
         }),
+        json!({
+            "name": "add_image",
+            "title": "Bild hochladen",
+            "description": "Add a picture (png, jpg, gif, webp, svg) to an entry: it is stored in the entry's folder (Hugo page bundle) and, unless insert is false, the image markup (Hugo figure shortcode or Markdown, as set in hmb) is appended to the body. Give either path (a file on this computer) or data_base64 with file_name. Needs 'Schreiben erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "Entry id."},
+                "path": {"type": "string", "description": "Absolute path of a picture file on this computer."},
+                "data_base64": {"type": "string", "description": "The picture itself, base64 encoded (max. 25 MB)."},
+                "file_name": {"type": "string", "description": "File name for data_base64, e.g. diagram.png."},
+                "insert": {"type": "boolean", "default": true, "description": "Append the image markup to the body."},
+                "profile": profile_prop()
+            }, "required": ["id"]},
+            "annotations": rw
+        }),
+        json!({
+            "name": "delete_entry",
+            "title": "Eintrag löschen",
+            "description": "Delete an entry with its folder and pictures. The deletion reaches the Hugo site with the next sync/publish. Needs 'Schreiben erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "id": {"type": "string"},
+                "profile": profile_prop()
+            }, "required": ["id"]},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false}
+        }),
+        json!({
+            "name": "set_tag_parent",
+            "title": "Tag einordnen",
+            "description": "Edit the tag ontology: make parent the parent tag of tag (an entry with tag then also matches a search for parent). An empty or missing parent makes tag a main tag again. Needs 'Schreiben erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "tag": {"type": "string"},
+                "parent": {"type": "string"},
+                "profile": profile_prop()
+            }, "required": ["tag"]},
+            "annotations": rw
+        }),
+        json!({
+            "name": "sync_status",
+            "title": "Sync-Stand",
+            "description": "Local changes waiting for the next sync, the last sync, and the sync folder (the content folder of the Hugo site).",
+            "inputSchema": {"type": "object", "properties": {"profile": profile_prop()}},
+            "annotations": ro
+        }),
+        json!({
+            "name": "sync",
+            "title": "Synchronisieren",
+            "description": "Sync the local entries with the sync folder (the Hugo site's content folder) by comparing the files: new and changed files are copied in both directions (newer wins if both changed); a file is only deleted if it existed on both sides at the last sync and was deleted on one side since, so files added by hand are never deleted. full=true ignores the last state and never deletes. Local folders only, no network. Needs 'Schreiben erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "full": {"type": "boolean", "default": false},
+                "profile": profile_prop()
+            }},
+            "annotations": rw
+        }),
+        json!({
+            "name": "git_status",
+            "title": "Git-Stand",
+            "description": "Branch, commits ahead/behind, and which blog entries are new, changed or deleted since the last commit in the blog's Git repository, plus the suggested commit message. Local only, no network.",
+            "inputSchema": {"type": "object", "properties": {"profile": profile_prop()}},
+            "annotations": ro
+        }),
+        json!({
+            "name": "git_pull",
+            "title": "Git Pull",
+            "description": "git pull --rebase --autostash in the blog's repository (uses this computer's Git login), then sync so new entries from the repository show up in hmb (sync needs 'Schreiben erlauben'). Needs 'Git und Veröffentlichen erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "sync_after": {"type": "boolean", "default": true},
+                "profile": profile_prop()
+            }},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
+        }),
+        json!({
+            "name": "publish",
+            "title": "Veröffentlichen",
+            "description": "Publish: sync the local entries into the Hugo content folder, git commit the blog content (message given or suggested from the changed entries), git pull --rebase, git push. The site is rebuilt by whatever builds it from the repository (e.g. GitHub Actions). Needs 'Schreiben erlauben' and 'Git und Veröffentlichen erlauben' in hmb.",
+            "inputSchema": {"type": "object", "properties": {
+                "message": {"type": "string", "description": "Commit message; default: suggested from the changes."},
+                "sync_first": {"type": "boolean", "default": true},
+                "profile": profile_prop()
+            }},
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": true}
+        }),
     ]
 }
 
 fn is_write(name: &str) -> bool {
-    matches!(name, "create_entry" | "update_entry" | "add_snippet")
+    matches!(name, "create_entry" | "update_entry" | "add_snippet" | "add_image" | "delete_entry" | "set_tag_parent" | "sync" | "publish")
+}
+
+fn is_git(name: &str) -> bool {
+    matches!(name, "git_pull" | "publish")
 }
 
 fn call(name: &str, args: &Value) -> Result<Value, String> {
@@ -210,6 +299,9 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
     }
     if is_write(name) && !profiles.mcp_write {
         return Err(READONLY_MSG.into());
+    }
+    if is_git(name) && !profiles.mcp_git {
+        return Err(NOGIT_MSG.into());
     }
     if name == "list_profiles" {
         let list: Vec<Value> = profiles
@@ -226,7 +318,9 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
         "get_entry" => {
             let arts = store::load_articles(&cfg);
             let a = find(&arts, str_arg(args, "id").unwrap_or_default())?;
-            Ok(full(&cfg, a))
+            let mut v = full(&cfg, a);
+            v["images"] = json!(store::article_images(&cfg, a));
+            Ok(v)
         }
         "list_tags" => {
             let arts = store::load_articles(&cfg);
@@ -276,6 +370,7 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             a.abstract_ = str_arg(args, "abstract").unwrap_or_default().trim().to_string();
             a.body = str_arg(args, "body").unwrap_or_default().to_string();
             a.tags = store::normalize_tags(&strings(args, "tags"));
+            a.categories = categories(args)?;
             a.draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
             store::save_article(&cfg, &a)?;
             store::log_tx(&cfg, &a, "created")?;
@@ -300,6 +395,9 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             let remove: Vec<String> = strings(args, "remove_tags").iter().map(|t| store::normalize_tag(t)).collect();
             a.tags = store::normalize_tags(&a.tags);
             a.tags.retain(|t| !remove.contains(t));
+            if args.get("categories").is_some() {
+                a.categories = categories(args)?;
+            }
             if let Some(d) = args.get("draft").and_then(|v| v.as_bool()) {
                 a.draft = d;
             }
@@ -310,6 +408,69 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
             store::log_tx(&cfg, &a, "updated")?;
             Ok(json!({"updated": summary(&a)}))
         }
+        "add_image" => add_image(&cfg, args),
+        "delete_entry" => {
+            let arts = store::load_articles(&cfg);
+            let a = find(&arts, str_arg(args, "id").unwrap_or_default())?.clone();
+            store::delete_article(&cfg, &a)?;
+            store::log_tx(&cfg, &a, "deleted")?;
+            Ok(json!({"deleted": summary(&a)}))
+        }
+        "set_tag_parent" => {
+            let tag = store::normalize_tag(str_arg(args, "tag").unwrap_or_default());
+            if tag.is_empty() {
+                return Err("tag fehlt.".into());
+            }
+            let parent = store::normalize_tag(str_arg(args, "parent").unwrap_or_default());
+            let meta = cfg.meta_dir();
+            let mut onto = Ontology::load(&meta);
+            if parent.is_empty() {
+                onto.parents.remove(&tag);
+            } else {
+                if parent == tag || onto.would_cycle(&tag, &parent) {
+                    return Err(format!("„{parent}“ liegt schon unter „{tag}“ – das ergäbe einen Kreis."));
+                }
+                onto.parents.insert(tag.clone(), parent.clone());
+            }
+            onto.save(&meta)?;
+            Ok(json!({"tag": tag, "parent": onto.parent(&tag)}))
+        }
+        "sync_status" => {
+            let pending: Vec<Value> = store::load_pending(&cfg.meta_dir())
+                .iter()
+                .map(|e| json!({"action": e.action, "id": e.id, "title": e.title, "path": e.path, "time": e.time}))
+                .collect();
+            Ok(json!({
+                "pending": pending,
+                "last_sync": cfg.last_sync,
+                "data_folder": cfg.content_root(),
+                "sync_folder": (!cfg.sync_dir.as_os_str().is_empty()).then(|| cfg.sync_dir.clone()),
+                "problem": sync::folder_problem(&cfg),
+            }))
+        }
+        "sync" => run_sync(&cfg, args.get("full").and_then(|v| v.as_bool()).unwrap_or(false)),
+        "git_status" => {
+            let repo = gitops::repo_for(&cfg)?;
+            let scope = gitops::scope(&cfg, &repo);
+            let st = gitops::status(&repo, &scope)?;
+            Ok(git_status_json(&repo, &st))
+        }
+        "git_pull" => {
+            let repo = gitops::repo_for(&cfg)?;
+            let out = gitops::pull(&repo)?;
+            let mut v = json!({"repository": repo, "git_pull": out});
+            if args.get("sync_after").and_then(|v| v.as_bool()).unwrap_or(true) {
+                v["sync"] = if !profiles.mcp_write {
+                    json!({"skipped": READONLY_MSG})
+                } else if cfg.sync_dir.as_os_str().is_empty() {
+                    json!({"skipped": "Kein Sync-Ordner eingestellt."})
+                } else {
+                    run_sync(&cfg, false)?
+                };
+            }
+            Ok(v)
+        }
+        "publish" => publish(&cfg, args),
         _ => Err(format!("Unknown tool: {name}")),
     }
 }
@@ -342,6 +503,15 @@ fn strings(args: &Value, key: &str) -> Vec<String> {
     }
 }
 
+/// The `categories` argument; only the fixed list is accepted.
+fn categories(args: &Value) -> Result<Vec<String>, String> {
+    let list = store::normalize_categories(&strings(args, "categories"));
+    if let Some(bad) = list.iter().find(|c| !store::CATEGORIES.contains(&c.as_str())) {
+        return Err(format!("Kategorie „{bad}“ gibt es nicht. Erlaubt: {}", store::CATEGORIES.join(", ")));
+    }
+    Ok(list)
+}
+
 fn find<'a>(arts: &'a [Article], id: &str) -> Result<&'a Article, String> {
     let id = id.trim().trim_matches('/');
     if id.is_empty() {
@@ -359,6 +529,7 @@ fn summary(a: &Article) -> Value {
         "title": a.title,
         "date": a.date.format("%Y-%m-%d %H:%M").to_string(),
         "tags": a.tags,
+        "categories": a.categories,
         "abstract": a.abstract_,
         "draft": a.draft,
         "folder": a.rel_dir,
@@ -396,4 +567,162 @@ fn list_entries(cfg: &Config, args: &Value) -> Result<Value, String> {
         .collect();
     let page: Vec<Value> = hits.iter().skip(offset).take(limit).map(|a| summary(a)).collect();
     Ok(json!({"total": hits.len(), "offset": offset, "entries": page}))
+}
+
+/// Sync with the sync folder and store the new sync state in the profile (the app reloads it).
+fn run_sync(cfg: &Config, full_sync: bool) -> Result<Value, String> {
+    let r = if full_sync { sync::full_sync(cfg) } else { sync::sync(cfg) }?;
+    store::record_sync(&cfg.title)?;
+    let imported: Vec<Value> = r
+        .imported
+        .iter()
+        .take(100)
+        .map(|e| json!({"action": e.action, "id": e.id, "title": e.title, "client": e.client}))
+        .collect();
+    Ok(json!({"log": r.log, "imported": imported, "imported_total": r.imported.len()}))
+}
+
+fn git_status_json(repo: &std::path::Path, st: &gitops::Status) -> Value {
+    let changes: Vec<Value> = st
+        .changes
+        .iter()
+        .map(|c| json!({"kind": c.kind.label(), "title": c.title, "folder": c.dir}))
+        .collect();
+    json!({
+        "repository": repo,
+        "branch": st.branch,
+        "ahead": st.ahead,
+        "behind": st.behind,
+        "changes": changes,
+        "other_files": st.other,
+        "suggested_message": gitops::commit_message(st),
+    })
+}
+
+fn publish(cfg: &Config, args: &Value) -> Result<Value, String> {
+    let mut steps: Vec<Value> = Vec::new();
+    let has_sync = !cfg.sync_dir.as_os_str().is_empty();
+    if args.get("sync_first").and_then(|v| v.as_bool()).unwrap_or(true) && has_sync {
+        let r = run_sync(cfg, false).map_err(|e| format!("Synchronisieren fehlgeschlagen: {e}"))?;
+        steps.push(json!({"step": "sync", "result": r}));
+    }
+    let repo = gitops::repo_for(cfg)?;
+    let scope = gitops::scope(cfg, &repo);
+    let st = gitops::status(&repo, &scope)?;
+    if st.is_clean() {
+        steps.push(json!({"step": "commit", "result": "Nichts Neues zu committen."}));
+    } else {
+        let msg = str_arg(args, "message")
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| gitops::commit_message(&st));
+        let out = gitops::commit(&repo, &scope, &msg).map_err(|e| format!("git commit fehlgeschlagen: {e}"))?;
+        steps.push(json!({"step": "commit", "message": msg, "result": out}));
+    }
+    let out = gitops::pull(&repo).map_err(|e| format!("git pull fehlgeschlagen (nichts gepusht): {e}"))?;
+    steps.push(json!({"step": "pull", "result": out}));
+    let out = gitops::push(&repo).map_err(|e| format!("git push fehlgeschlagen: {e}"))?;
+    steps.push(json!({"step": "push", "result": out}));
+    let after = gitops::status(&repo, &scope).ok();
+    Ok(json!({
+        "published": true,
+        "repository": repo,
+        "steps": steps,
+        "after": after.map(|s| git_status_json(&repo, &s)),
+    }))
+}
+
+fn add_image(cfg: &Config, args: &Value) -> Result<Value, String> {
+    let arts = store::load_articles(cfg);
+    let mut a = find(&arts, str_arg(args, "id").unwrap_or_default())?.clone();
+    let file = match (str_arg(args, "path"), str_arg(args, "data_base64")) {
+        (Some(p), _) if !p.trim().is_empty() => {
+            let p = std::path::Path::new(p.trim());
+            if !p.is_absolute() {
+                return Err("path muss ein absoluter Pfad sein.".into());
+            }
+            store::add_image(cfg, &a, p)?
+        }
+        (_, Some(data)) if !data.trim().is_empty() => {
+            let name = str_arg(args, "file_name").unwrap_or("bild.png");
+            let name = std::path::Path::new(name)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "bild.png".into());
+            // also accept a data URL ("data:image/png;base64,…")
+            let data = data.rsplit_once("base64,").map(|(_, d)| d).unwrap_or(data);
+            let bytes = decode_base64(data)?;
+            store::add_image_bytes(cfg, &a, &name, &bytes)?
+        }
+        _ => return Err("path oder data_base64 fehlt.".into()),
+    };
+    let markup = store::image_markup(cfg, &file);
+    let insert = args.get("insert").and_then(|v| v.as_bool()).unwrap_or(true);
+    let mut inserted = false;
+    if insert && !a.body.contains(&format!("\"{file}\"")) && !a.body.contains(&format!("({file})")) {
+        if !a.body.is_empty() && !a.body.ends_with('\n') {
+            a.body.push('\n');
+        }
+        if !a.body.is_empty() {
+            a.body.push('\n');
+        }
+        a.body.push_str(&markup);
+        a.body.push('\n');
+        store::save_article(cfg, &a)?;
+        inserted = true;
+    }
+    store::log_tx(cfg, &a, "updated")?;
+    Ok(json!({"file": file, "markup": markup, "inserted": inserted, "entry": summary(&a)}))
+}
+
+/// Standard or URL-safe base64; whitespace is ignored.
+fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("data_base64 ist kein gültiges Base64.".into()),
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+        if out.len() > store::MAX_IMAGE_BYTES {
+            return Err(format!("Das Bild ist größer als {} MB.", store::MAX_IMAGE_BYTES / 1024 / 1024));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        assert_eq!(decode_base64("aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(decode_base64("aGVs\nbG8").unwrap(), b"hello");
+        assert!(decode_base64("a*b").is_err());
+    }
+
+    #[test]
+    fn every_tool_has_a_schema_and_rights() {
+        for t in tools() {
+            let n = t["name"].as_str().unwrap();
+            assert!(t["inputSchema"]["type"] == "object", "{n}");
+            if is_git(n) {
+                assert!(n == "git_pull" || is_write(n), "{n}");
+            }
+        }
+    }
 }

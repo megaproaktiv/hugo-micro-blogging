@@ -101,6 +101,8 @@ pub struct HmbApp {
     onto: Ontology,
     snippets: Vec<Snippet>,
     snippets_mtime: Option<SystemTime>,
+    tags_mtime: Option<SystemTime>,
+    config_mtime: Option<SystemTime>,
     last_watch: f64,
 
     search: String,
@@ -200,6 +202,8 @@ impl HmbApp {
             onto: Ontology::default(),
             snippets: vec![],
             snippets_mtime: None,
+            tags_mtime: None,
+            config_mtime: None,
             last_watch: 0.0,
             search: String::new(),
             selected_tag: None,
@@ -296,6 +300,7 @@ impl HmbApp {
         self.onto = Ontology::load(&self.cfg.meta_dir());
         self.snippets = store::load_snippets(&self.cfg.meta_dir());
         self.snippets_mtime = widgets::mtime(&store::snippets_path(&self.cfg.meta_dir()));
+        self.tags_mtime = widgets::mtime(&self.cfg.meta_dir().join("tags.json"));
         self.pending_mtime = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
         // refresh an open, unchanged article from disk (e.g. after a sync)
         if let Some(ed) = &mut self.editor {
@@ -474,7 +479,7 @@ impl HmbApp {
 
     // ------------------------------------------------------------ sync
 
-    /// Normal sync (transactions only) or, with `full`, a complete comparison of both folders.
+    /// Normal sync (file comparison against the last synced state) or, with `full`, without it (never deletes).
     fn start_sync(&mut self, ctx: &egui::Context, full: bool) {
         if self.sync_rx.is_some() {
             return;
@@ -504,10 +509,6 @@ impl HmbApp {
         match res {
             Ok(r) => {
                 self.reload();
-                self.cfg.last_tx = r.last_tx.clone();
-                self.cfg.last_tx_files = r.last_tx_files.clone();
-                self.settings_draft.last_tx = r.last_tx;
-                self.settings_draft.last_tx_files = r.last_tx_files;
                 self.cfg.last_sync =
                     Some(chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false));
                 if !self.demo {
@@ -533,8 +534,6 @@ impl HmbApp {
         let c = store::slugify(&self.settings_draft.client, 24);
         self.settings_draft.client = if c.is_empty() { "client".into() } else { c };
         // sync bookkeeping always comes from the live settings
-        self.settings_draft.last_tx = self.cfg.last_tx.clone();
-        self.settings_draft.last_tx_files = self.cfg.last_tx_files.clone();
         self.settings_draft.last_sync = self.cfg.last_sync.clone();
         self.cfg = self.settings_draft.clone();
         if changed_dir {
@@ -584,6 +583,21 @@ impl HmbApp {
             self.snippets = store::load_snippets(&self.cfg.meta_dir());
             if self.snippets.len() > before {
                 self.set_status("Neues Snippet empfangen.", true);
+            }
+        }
+        // tag ontology changed from outside (MCP set_tag_parent)
+        let m = widgets::mtime(&self.cfg.meta_dir().join("tags.json"));
+        if m != self.tags_mtime {
+            self.tags_mtime = m;
+            self.onto = Ontology::load(&self.cfg.meta_dir());
+        }
+        // sync state written by a sync outside the window (MCP, `hmb --sync`)
+        let m = widgets::mtime(&store::config_path());
+        if m != self.config_mtime {
+            let first = self.config_mtime.is_none();
+            self.config_mtime = m;
+            if !first && !self.demo && self.screenshot.is_none() {
+                self.adopt_outside_sync();
             }
         }
         // entries written by someone else (the MCP server) are noted in the pending file

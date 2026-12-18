@@ -71,7 +71,7 @@ impl HmbApp {
                         if ui
                             .add_enabled(!syncing, egui::Button::new(label))
                             .on_hover_text(
-                                "Neue Transaktionen aus dem Sync-Ordner holen und eigene Änderungen hineinschreiben",
+                                "Beide Ordner vergleichen: Neues holen, eigene Änderungen hineinschreiben – von Hand hinzugefügte Dateien bleiben erhalten",
                             )
                             .clicked()
                         {

@@ -1,0 +1,36 @@
+hmb – Hugo Microblogger für Windows
+====================================
+
+Installieren
+------------
+1. Den Ordner aus dem ZIP an einen festen Ort kopieren, z. B.
+   C:\Users\<Name>\AppData\Local\Programs\hmb\
+2. hmb.exe starten. Beim ersten Start zeigt Windows SmartScreen eventuell
+   "Der Computer wurde durch Windows geschützt" – auf "Weitere Informationen"
+   und dann "Trotzdem ausführen" klicken (das Programm ist nicht signiert).
+3. Optional: Rechtsklick auf hmb.exe > "An Start anheften" oder eine
+   Verknüpfung auf den Desktop legen.
+
+Einstellungen liegen unter %APPDATA%\hmb\config.json.
+
+Was unter Windows anders ist
+----------------------------
+- Das Symbol erscheint im Infobereich der Taskleiste (unten rechts) statt in
+  der Menüleiste.
+- Den systemweiten Rechtsklick-Eintrag "Als hmb-Snippet speichern" gibt es
+  nur auf dem Mac. Snippets gehen unter Windows über die App oder über
+  "hmb.exe --snippet Text".
+- Git: Für Pull, Commit, Push und Veröffentlichen muss "Git for Windows"
+  installiert sein (git im PATH) und eine Anmeldung bei GitHub eingerichtet sein.
+- hmb braucht OpenGL 2 (jede normale Grafikkarte; in manchen virtuellen
+  Maschinen ohne Grafiktreiber startet es nicht).
+
+KI-Assistenten (MCP)
+--------------------
+In hmb: Einstellungen > "MCP-Server …". Dort stehen die Befehle für
+Claude Code und Kiro zum Kopieren, passend zu diesem Rechner. Als Programm
+eingetragen sieht der Kiro-Eintrag so aus:
+
+  "hmb": { "command": "C:\\...\\hmb\\hmb.exe", "args": ["--mcp"] }
+
+Ausführliche Anleitung: doc/MCP.md im Repository.

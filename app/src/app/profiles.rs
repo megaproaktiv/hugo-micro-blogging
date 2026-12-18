@@ -12,7 +12,34 @@ impl HmbApp {
         }
         let i = self.profiles.active.min(self.profiles.profiles.len() - 1);
         self.profiles.profiles[i] = self.cfg.clone();
-        store::save_profiles(&self.profiles)
+        let r = store::save_profiles(&self.profiles);
+        self.config_mtime = widgets::mtime(&store::config_path());
+        r
+    }
+
+    /// Takes over the sync state (and the MCP switches) another process wrote to the settings
+    /// file, so the window shows the right "last synced" time.
+    pub(super) fn adopt_outside_sync(&mut self) {
+        let disk = store::load_profiles();
+        let mut newer = false;
+        for c in self.profiles.profiles.iter_mut() {
+            if let Some(d) = disk.profiles.iter().find(|d| d.title == c.title) {
+                if d.last_sync.is_some() && d.last_sync > c.last_sync {
+                    c.last_sync = d.last_sync.clone();
+                    newer = true;
+                }
+            }
+        }
+        if newer {
+            let i = self.profiles.active.min(self.profiles.profiles.len() - 1);
+            let c = &self.profiles.profiles[i];
+            if c.last_sync > self.cfg.last_sync {
+                self.cfg.last_sync = c.last_sync.clone();
+                self.settings_draft.last_sync = c.last_sync.clone();
+                self.reload();
+                self.set_status("Von außen synchronisiert (z. B. über MCP) – Einträge neu geladen.", true);
+            }
+        }
     }
 
     fn busy(&self) -> bool {
