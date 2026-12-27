@@ -97,7 +97,7 @@ Der übliche Ablauf: `git_pull` → `create_entry` → `add_image` → (`get_ent
 | `list_tags` | alle Tags mit Anzahl und Ober-Tag |
 | `list_snippets` | gesammelte Snippets |
 | `list_profiles` | Profile (Hugo-Seiten); jedes Werkzeug nimmt `profile` an |
-| `create_entry` | neuer Eintrag: Titel, Abstract, Markdown, Tags, Kategorien (nur aws, development, connect, testing, tools), Entwurf |
+| `create_entry` | neuer Eintrag: Titel, Abstract, Markdown, Tags, Kategorien (nur aws, development, connect, testing, tools), Entwurf, Bereich (`section`) und Ordnername (`folder`) |
 | `update_entry` | Eintrag ändern – nur die angegebenen Felder (auch Datum, Kategorien, Tags hinzufügen/entfernen) |
 | `add_image` | Bild hochladen: Pfad auf dem Rechner **oder** Base64-Daten; landet im Ordner des Eintrags, der Bild-Tag wird angehängt |
 | `delete_entry` | Eintrag samt Ordner löschen |

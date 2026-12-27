@@ -167,7 +167,8 @@ fn tools() -> Vec<Value> {
                 "tags": {"type": "array", "items": {"type": "string"}},
                 "categories": {"type": "array", "items": {"type": "string", "enum": ["aws", "development", "connect", "testing", "tools"]}, "description": "Hugo categories; only these five exist."},
                 "draft": {"type": "boolean", "default": false},
-                "section": {"type": "string", "description": "Only for the sections layout, e.g. aws/lambda."},
+                "section": {"type": "string", "description": "Only for the sections layout, e.g. aws/lambda (at most 4 levels)."},
+                "folder": {"type": "string", "description": "The entry's own folder name; default: made from the title."},
                 "profile": profile_prop()
             }, "required": ["title"]},
             "annotations": rw
@@ -366,11 +367,13 @@ fn call(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("title fehlt.".into());
             }
             let section = str_arg(args, "section").map(String::from).unwrap_or_else(|| cfg.default_section.clone());
-            let mut a = store::new_article(&cfg, &title, &section);
+            let mut a = store::new_article_in(&cfg, &title, &section, str_arg(args, "folder").unwrap_or_default());
             a.abstract_ = str_arg(args, "abstract").unwrap_or_default().trim().to_string();
             a.body = str_arg(args, "body").unwrap_or_default().to_string();
             a.tags = store::normalize_tags(&strings(args, "tags"));
-            a.categories = categories(args)?;
+            if args.get("categories").is_some() {
+                a.categories = categories(args)?;
+            }
             a.draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
             store::save_article(&cfg, &a)?;
             store::log_tx(&cfg, &a, "created")?;

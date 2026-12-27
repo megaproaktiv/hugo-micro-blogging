@@ -16,7 +16,8 @@ folder sync with the Hugo site's `content` folder, a Git window (pull, commit, p
   notes, LIESMICH) are German.
 - Repo: `megaproaktiv/hugo-micro-blogging`. The git root is the **parent** of `app/`; the cargo
   project is `app/` itself (`app/Cargo.toml`). `dist/`, `target/`, `Cargo.lock` are git-ignored.
-- The version lives in `Cargo.toml` only (`env!("CARGO_PKG_VERSION")` everywhere else).
+- The version lives in `Cargo.toml` only (`env!("CARGO_PKG_VERSION")` everywhere else; shown in the
+  window title and the top bar).
 
 ## Build, run, test
 
@@ -35,7 +36,8 @@ shows demo data (`store::write_demo`).
 
 To take screenshots **without the person's real data**, point `HOME` at a temp folder:
 `HOME=$T ./target/debug/hmb --doc-fixture $T` builds a sample blog, then
-`HOME=$T ./target/debug/hmb --screenshot x.png --doc-view <main|settings|snippets|editor|sync|mcp|git>`.
+`HOME=$T ./target/debug/hmb --screenshot x.png --doc-view <main|settings|snippets|editor|sync|mcp|git|new>`
+(`new` opens a new entry; `HMB_SECTION=aws/lambda` pre-fills its Bereich).
 On macOS `dirs` follows `$HOME`, so settings go to `$T/Library/Application Support/hmb/config.json`.
 `HMB_OPEN=<id or folder end>` picks the article shown in a screenshot.
 
@@ -68,7 +70,7 @@ temp HOME), `HMB_ICON_OUT=<dir>` (writes icon PNGs).
 |---|---|
 | `src/main.rs` | CLI flags, viewport/NativeOptions, `eframe::run_native` |
 | `src/app.rs` | `HmbApp` state and `update()`: polling of threads (sync, git, file picks), `watch_files`, shortcuts, sync start/finish |
-| `src/app/editor.rs` | editor: title, date, draft, ID, section, **tags**, **categories**, abstract, toolbar, edit/split/preview |
+| `src/app/editor.rs` | editor: title, date, draft, ID, section picker (`section_picker`, ≤ `MAX_SECTION_LEVELS` = 4 levels from `store::section_dirs`) + own folder (`folder_field`), **tags**, **categories**, abstract, toolbar, edit/split/preview; Alt/Option+↑/↓ moves lines (`store::move_lines`) |
 | `src/app/panels.rs` | top bar (profile picker, tag search, Neu, Snippets, Synchronisieren, Git, ⚙), tag sidebar, list with paging |
 | `src/app/windows.rs` | settings, news after sync, tag ontology, snippets, right-click service, duplicate repair windows |
 | `src/app/git.rs` | Git window (status, suggested commit message, pull/commit/push in a thread) |
@@ -109,6 +111,12 @@ Each article is a Hugo page bundle: `<content root>/<folder>/index.md` + its pic
   Hugo site root when the content folder is inside a Hugo site, see `meta_of` / `hugo_site_of`).
 - Layout **dated**: `YYYY/MM/DD/<slug>/index.md`, abstract in frontmatter (`abstract:`).
 - Layout **sections**: `<section>/<sub>/<slug>/index.md`, abstract = text before `<!--more-->`.
+- Existing articles (sections layout) are moved with `store::move_article(cfg, a, section, folder)`
+  (folder rename, ID re-made from the new path, empty parents pruned); the app logs `deleted` + `created`
+  and reopens it (`HmbApp::move_current`, editor fields filled by `open_existing`).
+- New articles: `store::new_article_in(cfg, title, section, folder)`; `folder` empty = slug of the title,
+  a `-2`, `-3` … suffix keeps it unique. The folder is fixed at the first save (`Editor::section/folder`).
+  In the sections layout the first level becomes the category if it is one of `CATEGORIES`.
 - ID: `YYYY-MM-DD-<folder path joined by ->` (`make_id`); stored as `id:` in frontmatter.
 - Frontmatter (`FrontMatter`): `title`, `date` (RFC 3339 with offset), `id`, `draft`, `tags`
   (lower-case, no `#`), `categories`, `abstract`, plus every other field kept in `extra`

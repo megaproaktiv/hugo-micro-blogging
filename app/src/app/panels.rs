@@ -26,7 +26,7 @@ impl HmbApp {
                         Color32::WHITE,
                     );
                     ui.label(RichText::new("hmb").size(19.0).strong().color(INK));
-                    ui.label(RichText::new("Hugo Microblogger").small().color(MUTED));
+                    ui.label(RichText::new(format!("Hugo Microblogger {}", env!("CARGO_PKG_VERSION"))).small().color(MUTED));
                     ui.add_space(16.0);
                     self.profile_selector(ui);
                     ui.add_space(8.0);

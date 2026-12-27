@@ -82,7 +82,7 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("hmb – Hugo Microblogger")
+        .with_title(format!("hmb {} – Hugo Microblogger", env!("CARGO_PKG_VERSION")))
         .with_icon(std::sync::Arc::new(icon::app_icon()))
         .with_inner_size([1320.0, 820.0])
         .with_min_inner_size([960.0, 560.0])

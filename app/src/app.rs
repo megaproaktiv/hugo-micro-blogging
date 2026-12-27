@@ -53,6 +53,18 @@ struct Editor {
     last_change: f64,
     /// section path for new articles (sections layout)
     section: String,
+    /// the new article's own folder name ("" = made from the title)
+    folder: String,
+}
+
+/// Editor for an existing article; Bereich and folder are filled in from its path so they can be changed.
+fn open_existing(a: Article, cfg: &store::Config) -> Editor {
+    let mut ed = Editor::open(a, false);
+    if cfg.layout == store::Layout::Sections {
+        ed.section = ed.a.section(cfg);
+        ed.folder = ed.a.rel_dir.rsplit('/').next().unwrap_or("").to_string();
+    }
+    ed
 }
 
 impl Editor {
@@ -66,6 +78,7 @@ impl Editor {
             cursor: None,
             last_change: 0.0,
             section: String::new(),
+            folder: String::new(),
         }
     }
 
@@ -275,6 +288,12 @@ impl HmbApp {
             }
             Some("main") => app.view = ViewMode::Preview,
             Some("git") => app.open_git(),
+            Some("new") => {
+                app.new_entry();
+                if let Some(ed) = &mut app.editor {
+                    ed.section = std::env::var("HMB_SECTION").unwrap_or_default();
+                }
+            }
             _ => {}
         }
         let msg = format!("{} Einträge geladen aus {}", app.articles.len(), widgets::show_path(&app.data));
@@ -306,7 +325,7 @@ impl HmbApp {
         if let Some(ed) = &mut self.editor {
             if !ed.dirty() && !ed.is_new {
                 if let Some(a) = self.articles.iter().find(|a| a.rel_dir == ed.a.rel_dir) {
-                    *ed = Editor::open(a.clone(), false);
+                    *ed = open_existing(a.clone(), &self.cfg);
                 }
             }
         }
@@ -392,7 +411,7 @@ impl HmbApp {
     fn open_article(&mut self, idx: usize) {
         self.save_current();
         if let Some(a) = self.articles.get(idx).cloned() {
-            self.editor = Some(Editor::open(a, false));
+            self.editor = Some(open_existing(a, &self.cfg));
             self.confirm_delete = false;
         }
     }
@@ -429,9 +448,12 @@ impl HmbApp {
         }
         if ed.is_new {
             // the folder name (and so the ID) comes from the title at the first save
-            let fresh = store::new_article(&self.cfg, &ed.a.title, &ed.section);
+            let fresh = store::new_article_in(&self.cfg, &ed.a.title, &ed.section, &ed.folder);
             ed.a.rel_dir = fresh.rel_dir;
             ed.a.id = fresh.id;
+            if ed.a.categories.is_empty() {
+                ed.a.categories = fresh.categories;
+            }
             for (k, v) in fresh.extra {
                 ed.a.extra.entry(k).or_insert(v);
             }
@@ -454,6 +476,30 @@ impl HmbApp {
                 self.set_status(format!("Gespeichert: {}", a.id), true);
             }
             Err(e) => self.set_status(format!("Speichern fehlgeschlagen: {e}"), false),
+        }
+    }
+
+    /// Moves the open article to the Bereich/folder chosen in the editor.
+    fn move_current(&mut self) {
+        self.save_current();
+        let Some(ed) = &self.editor else { return };
+        if ed.is_new {
+            return;
+        }
+        let old = ed.saved.clone();
+        match store::move_article(&self.cfg, &old, &ed.section, &ed.folder) {
+            Ok(m) => {
+                let _ = store::log_tx(&self.cfg, &old, "deleted");
+                let _ = store::log_tx(&self.cfg, &m, "created");
+                self.pending_mtime = widgets::mtime(&store::pending_path(&self.cfg.meta_dir()));
+                if let Some(slot) = self.articles.iter_mut().find(|x| x.rel_dir == old.rel_dir) {
+                    *slot = m.clone();
+                }
+                let shown = m.rel_dir.strip_prefix(&self.cfg.root_prefix()).unwrap_or(&m.rel_dir).to_string();
+                self.editor = Some(open_existing(m, &self.cfg));
+                self.set_status(format!("Verschoben nach {shown}"), true);
+            }
+            Err(e) => self.set_status(format!("Nicht verschoben: {e}"), false),
         }
     }
 

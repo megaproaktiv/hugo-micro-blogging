@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- Editor: **Option+↑ / Option+↓** (Windows: Alt) verschiebt die aktuelle Zeile – oder alle markierten
+  Zeilen – um eine Zeile nach oben oder unten.
+- Neuer Artikel im Layout „Nach Bereichen“: Der Bereich wird Stufe für Stufe gewählt (höchstens vier
+  Stufen). Jede Stufe bietet die Ordner an, die unter der vorigen schon existieren (⏷), oder nimmt einen
+  neuen Namen. Dahinter steht der Ordner des Artikels selbst – leer lassen, dann kommt er aus dem Titel.
+  Unten im Editor steht der geplante Pfad. Bei „Nach Datum“ lässt sich der Ordnername ebenso festlegen.
+- MCP `create_entry`: neues Feld `folder` für den Ordnernamen.
+- Den **Bereich nachträglich ändern**: Bei vorhandenen Artikeln steht der jetzige Bereich Stufe für Stufe
+  im Editor (jede Stufe als Auswahl der vorhandenen Ordner oder als neuer Name), dahinter der Ordnername.
+  „↪ Verschieben“ verschiebt den Artikelordner samt Bildern; die ID folgt dem neuen Pfad, leer gewordene
+  Ordner werden entfernt. Beim nächsten Synchronisieren wandert er auch im Blog an die neue Stelle.
+- Die **Versionsnummer** steht in der Titelzeile des Fensters und oben neben „Hugo Microblogger“.
+
+### Fixed
+
+- Ein neuer Artikel im Layout „Nach Bereichen“ bekam die erste Bereichsstufe als zweite
+  `categories`-Zeile. Jetzt wird sie nur als Kategorie gesetzt, wenn sie eine der fünf Kategorien ist.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

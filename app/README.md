@@ -10,6 +10,9 @@ Hugo-Blog zu schreiben, mit Tags zu ordnen und zwischen Ordnern abzugleichen.
 - **Liste mit 10 Einträgen pro Seite** – Überschrift, Datum, Tags und ein Abstract von höchstens 3 Zeilen.
 - **Haupttags links**, aufklappbar nach Ober- und Unterbegriffen („Tags ordnen“); oben Suche nach Tags.
 - **Editor mit Vorschau** – Titel, Datum, Tags, Kategorien, Entwurf, Abstract und Artikel in Markdown.
+  Option+↑/↓ (Windows: Alt) verschiebt Zeilen. Bei neuen Artikeln wählst du den Bereich Stufe für Stufe
+  aus den vorhandenen Ordnern (bis zu vier Stufen) und kannst den Ordnernamen des Artikels festlegen;
+  bei vorhandenen Artikeln verschiebt „↪ Verschieben“ den Artikel in einen anderen Bereich.
 - **Bilder** über „🖼 Bild“ oder per Drag-and-drop: Sie werden in den Ordner des Artikels kopiert, und
   der passende Hugo-Tag (`{{< figure … >}}`) oder Markdown-Bild-Tag wird eingefügt.
 - **Snippets** – kleine Textbausteine, auch systemweit per Rechtsklick → Dienste → „Als hmb-Snippet speichern“.

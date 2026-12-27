@@ -597,15 +597,45 @@ pub fn clean_section(s: &str) -> String {
         .join("/")
 }
 
+/// Most section levels offered in the editor (below them comes the article's own folder).
+pub const MAX_SECTION_LEVELS: usize = 4;
+
+/// Existing section folders directly below `parent` (e.g. `aws` -> `lambda`, `s3`), sorted.
+/// Article folders (with an index.md), hidden folders and nested `content` copies are left out.
+pub fn section_dirs(cfg: &Config, parent: &str) -> Vec<String> {
+    let parent = clean_section(parent);
+    let base = if parent.is_empty() { cfg.content_root() } else { cfg.content_root().join(&parent) };
+    let mut out: Vec<String> = fs::read_dir(&base)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| !n.starts_with('.') && !(parent.is_empty() && n == CONTENT_DIR))
+                .filter(|n| !base.join(n).join("index.md").exists())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 /// Plans the folder for a new article (unique), depending on the layout.
 pub fn new_article(cfg: &Config, title: &str, section: &str) -> Article {
+    new_article_in(cfg, title, section, "")
+}
+
+/// Like `new_article`, with the article's own folder name given (`""` = made from the title).
+pub fn new_article_in(cfg: &Config, title: &str, section: &str, folder: &str) -> Article {
     let now = Local::now().naive_local();
     let parent = match cfg.layout {
         Layout::Dated => now.format("%Y/%m/%d").to_string(),
         Layout::Sections => clean_section(section),
     };
     let base_dir = if parent.is_empty() { cfg.content_root() } else { cfg.content_root().join(&parent) };
-    let mut base = slugify(title, 40);
+    let mut base = slugify(folder, 60);
+    if base.is_empty() {
+        base = slugify(title, 40);
+    }
     if base.is_empty() {
         base = format!("eintrag-{}", now.format("%Y%m%d-%H%M"));
     }
@@ -621,12 +651,13 @@ pub fn new_article(cfg: &Config, title: &str, section: &str) -> Article {
         format!("{}{parent}/{slug}", cfg.root_prefix())
     };
     let mut extra = BTreeMap::new();
+    // sections layout: the first level is the category when it is one of the fixed categories
+    let mut categories = vec![];
     if cfg.layout == Layout::Sections {
-        if let Some(first) = parent.split('/').next().filter(|s| !s.is_empty()) {
-            extra.insert(
-                "categories".into(),
-                serde_yaml::Value::Sequence(vec![serde_yaml::Value::String(first.to_string())]),
-            );
+        if let Some(first) = parent.split('/').next().map(normalize_category) {
+            if CATEGORIES.contains(&first.as_str()) {
+                categories.push(first);
+            }
         }
     }
     if !cfg.author.trim().is_empty() {
@@ -638,12 +669,91 @@ pub fn new_article(cfg: &Config, title: &str, section: &str) -> Article {
         title: title.to_string(),
         date: now,
         tags: vec![],
-        categories: vec![],
+        categories,
         abstract_: String::new(),
         body: String::new(),
         draft: false,
         extra,
     }
+}
+
+/// Moves the lines touched by the selection `start..end` (char indices) one line up or down.
+/// Returns the new text and the new selection, or `None` at the top/bottom.
+pub fn move_lines(text: &str, start: usize, end: usize, up: bool) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let (start, end) = (start.min(chars.len()), end.min(chars.len()));
+    let line_of = |ci: usize| chars[..ci].iter().filter(|c| **c == '\n').count();
+    let first = line_of(start);
+    // a selection ending right after a line break does not take the next line along
+    let last = if end > start && chars[end - 1] == '\n' { line_of(end - 1) } else { line_of(end) };
+    let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let bottom = if text.ends_with('\n') { lines.len().saturating_sub(2) } else { lines.len() - 1 };
+    if (up && first == 0) || (!up && last >= bottom) {
+        return None;
+    }
+    let shift;
+    if up {
+        let n = lines.remove(first - 1);
+        shift = -((n.chars().count() + 1) as isize);
+        lines.insert(last, n);
+    } else {
+        let n = lines.remove(last + 1);
+        shift = (n.chars().count() + 1) as isize;
+        lines.insert(first, n);
+    }
+    let mv = |i: usize| (i as isize + shift).max(0) as usize;
+    Some((lines.join("\n"), mv(start), mv(end)))
+}
+
+/// Moves an article (with its pictures and other files) to `section/folder` (sections layout).
+/// `folder` empty = keep the current folder name. The ID follows the new path. Returns the moved
+/// article; the old folder and parents that became empty are removed.
+pub fn move_article(cfg: &Config, a: &Article, section: &str, folder: &str) -> Result<Article, String> {
+    let section = clean_section(section);
+    if section.split('/').filter(|p| !p.is_empty()).count() > MAX_SECTION_LEVELS {
+        return Err(format!("Höchstens {MAX_SECTION_LEVELS} Stufen für den Bereich."));
+    }
+    let old_name = a.rel_dir.rsplit('/').next().unwrap_or("").to_string();
+    let mut name = slugify(folder, 60);
+    if name.is_empty() {
+        name = old_name.clone();
+    }
+    let rel = if section.is_empty() { name.clone() } else { format!("{section}/{name}") };
+    let rel_dir = format!("{}{rel}", cfg.root_prefix());
+    if rel_dir == a.rel_dir {
+        return Ok(a.clone());
+    }
+    let (from, to) = (a.dir(&cfg.data_dir), cfg.data_dir.join(&rel_dir));
+    if to.exists() {
+        return Err(format!("Den Ordner {rel} gibt es schon – bitte einen anderen Namen wählen."));
+    }
+    if to.starts_with(&from) {
+        return Err("Ein Artikel kann nicht in seinen eigenen Ordner verschoben werden.".into());
+    }
+    if let Some(p) = to.parent() {
+        fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    if from.exists() {
+        fs::rename(&from, &to).map_err(|e| format!("Verschieben fehlgeschlagen: {e}"))?;
+    }
+    // tidy up folders that became empty
+    let stop = cfg.content_root();
+    let mut p = from.parent().map(|p| p.to_path_buf());
+    while let Some(d) = p {
+        if d == stop || !d.starts_with(&stop) {
+            break;
+        }
+        let _ = fs::remove_file(d.join(".DS_Store"));
+        if fs::remove_dir(&d).is_err() {
+            break;
+        }
+        p = d.parent().map(|p| p.to_path_buf());
+    }
+    let mut moved = a.clone();
+    moved.id = make_id(cfg, &rel_dir, &a.date);
+    moved.rel_dir = rel_dir;
+    save_article(cfg, &moved)?;
+    Ok(moved)
 }
 
 pub fn save_article(cfg: &Config, a: &Article) -> Result<(), String> {
@@ -673,16 +783,6 @@ pub fn delete_article(cfg: &Config, a: &Article) -> Result<(), String> {
         p = d.parent().map(|p| p.to_path_buf());
     }
     Ok(())
-}
-
-/// All section paths that already hold articles (for the sections layout).
-pub fn known_sections(cfg: &Config, articles: &[Article]) -> Vec<String> {
-    let set: BTreeSet<String> = articles
-        .iter()
-        .map(|a| a.section(cfg))
-        .filter(|s| !s.is_empty() && !s.chars().next().unwrap_or('x').is_ascii_digit())
-        .collect();
-    set.into_iter().collect()
 }
 
 // ---------------------------------------------------------------- images
@@ -1328,6 +1428,62 @@ mod hugo_tests {
         fs::create_dir_all(t.join("site/content/post")).unwrap();
         assert_eq!(hugo_site_of(&t.join("site/content/post")).unwrap().0, t.join("site"));
         assert_eq!(meta_of(&t.join("site/content/post")), t.join("site"));
+        let _ = fs::remove_dir_all(&t);
+    }
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::*;
+
+    #[test]
+    fn lines_move_with_the_selection() {
+        let t = "a\nbb\nccc";
+        // cursor in "bb" (char 3): up
+        assert_eq!(move_lines(t, 3, 3, true), Some(("bb\na\nccc".into(), 1, 1)));
+        assert_eq!(move_lines(t, 3, 3, false), Some(("a\nccc\nbb".into(), 7, 7)));
+        assert_eq!(move_lines(t, 0, 0, true), None);
+        assert_eq!(move_lines(t, 6, 6, false), None);
+        // two lines selected move together
+        assert_eq!(move_lines(t, 2, 7, true), Some(("bb\nccc\na".into(), 0, 5)));
+        // selection ending at the start of a line does not take that line
+        assert_eq!(move_lines("a\nb\nc", 0, 2, false), Some(("b\na\nc".into(), 2, 4)));
+        // a trailing newline is not a line to swap with
+        assert_eq!(move_lines("a\nb\n", 2, 2, false), None);
+        assert_eq!(move_lines("ä\nö", 2, 2, true), Some(("ö\nä".into(), 0, 0)));
+    }
+
+    #[test]
+    fn section_levels_and_own_folder() {
+        let t = std::env::temp_dir().join(format!("hmb-sections-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t);
+        for d in ["aws/lambda/x", "aws/s3", "aws/note", "dev", ".hidden"] {
+            fs::create_dir_all(t.join(d)).unwrap();
+        }
+        fs::write(t.join("aws/note/index.md"), "---\ntitle: n\n---\n").unwrap();
+        let cfg = Config { data_dir: t.clone(), content_subdir: String::new(), layout: Layout::Sections, ..Default::default() };
+        assert_eq!(section_dirs(&cfg, ""), vec!["aws", "dev"]);
+        assert_eq!(section_dirs(&cfg, "aws"), vec!["lambda", "s3"], "article folders are not sections");
+        assert_eq!(section_dirs(&cfg, "aws/lambda"), vec!["x"]);
+        let a = new_article_in(&cfg, "Mein Titel", "aws/lambda", "Eigener Ordner");
+        assert_eq!(a.rel_dir, "aws/lambda/eigener-ordner");
+        assert_eq!(a.categories, vec!["aws"]);
+        assert!(!a.extra.contains_key("categories"));
+        // move it to another section, pictures go along, empty folders are removed
+        save_article(&cfg, &a).unwrap();
+        fs::write(a.dir(&t).join("bild.png"), "png").unwrap();
+        let m = move_article(&cfg, &a, "dev/neu/tief", "").unwrap();
+        assert_eq!(m.rel_dir, "dev/neu/tief/eigener-ordner");
+        assert_eq!(m.id, format!("{}-dev-neu-tief-eigener-ordner", a.date.format("%Y-%m-%d")));
+        assert!(t.join("dev/neu/tief/eigener-ordner/bild.png").exists());
+        assert!(fs::read_to_string(t.join("dev/neu/tief/eigener-ordner/index.md")).unwrap().contains(&m.id));
+        assert!(!t.join("aws/lambda/eigener-ordner").exists());
+        assert!(t.join("aws/lambda/x").exists(), "other folders stay");
+        assert!(move_article(&cfg, &m, "aws", "../note").is_err() || t.join("aws/note/index.md").exists());
+        assert!(move_article(&cfg, &m, "a/b/c/d/e", "").is_err(), "at most 4 levels");
+        let b = new_article_in(&cfg, "Mein Titel", "dev", "");
+        assert_eq!(b.rel_dir, "dev/mein-titel");
+        assert!(b.categories.is_empty());
         let _ = fs::remove_dir_all(&t);
     }
 }

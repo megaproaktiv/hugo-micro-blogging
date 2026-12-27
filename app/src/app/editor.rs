@@ -88,12 +88,13 @@ impl HmbApp {
         let mut changed = false;
         let mut action_save = false;
         let mut action_delete = false;
+        let mut action_move = false;
         let mut fmt: Option<Fmt> = None;
         let mut prefix: Option<&'static str> = None;
         let mut snippet_insert: Option<String> = None;
         let mut pick_image = false;
         let layout = self.cfg.layout;
-        let sections = store::known_sections(&self.cfg, &self.articles);
+        let cfg = self.cfg.clone();
         let data = self.data.clone();
         let cfg_section = |a: &Article| a.section(&self.cfg);
         let current_section = self.editor.as_ref().map(|e| cfg_section(&e.a)).unwrap_or_default();
@@ -119,7 +120,8 @@ impl HmbApp {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let path = if ed.is_new {
-                            "Ordner wird beim ersten Speichern angelegt".to_string()
+                            let plan = store::new_article_in(&cfg, &ed.a.title, &ed.section, &ed.folder);
+                            format!("neu: {}/index.md", plan.rel_dir)
                         } else {
                             format!("{}/index.md", ed.a.rel_dir)
                         };
@@ -174,28 +176,38 @@ impl HmbApp {
             if layout == store::Layout::Sections {
                 ui.label(RichText::new("Bereich").color(MUTED));
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if ed.is_new {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(&mut ed.section)
-                                .hint_text("z. B. aws/mock")
-                                .desired_width(200.0),
-                        );
-                        changed |= r.changed();
-                        egui::ComboBox::from_id_salt("section_pick")
-                            .selected_text("vorhandene …")
-                            .width(160.0)
-                            .show_ui(ui, |ui| {
-                                for s in &sections {
-                                    if ui.selectable_label(ed.section == *s, s).clicked() {
-                                        ed.section = s.clone();
-                                    }
-                                }
-                            });
-                        ui.label(RichText::new("Ordner: Bereich/Titel").small().color(MUTED));
+                        changed |= section_picker(ui, &cfg, &mut ed.section);
+                        ui.label(RichText::new("/").color(MUTED));
+                        changed |= folder_field(ui, &mut ed.folder, &ed.a.title);
                     } else {
-                        let s = if current_section.is_empty() { "—".to_string() } else { current_section.clone() };
-                        ui.label(RichText::new(s).monospace().color(INK));
+                        // existing article: same picker, applied with "Verschieben"
+                        let cur_folder = ed.a.rel_dir.rsplit('/').next().unwrap_or("").to_string();
+                        section_picker(ui, &cfg, &mut ed.section);
+                        ui.label(RichText::new("/").color(MUTED));
+                        folder_field(ui, &mut ed.folder, &ed.a.title);
+                        let want_folder = store::slugify(&ed.folder, 60);
+                        let moved = store::clean_section(&ed.section) != current_section
+                            || (!want_folder.is_empty() && want_folder != cur_folder);
+                        if moved {
+                            let b = egui::Button::new(RichText::new("↪ Verschieben").color(Color32::WHITE)).fill(ACCENT);
+                            if ui.add(b).on_hover_text("Artikelordner samt Bildern in diesen Bereich verschieben").clicked() {
+                                action_move = true;
+                            }
+                            if ui.small_button("✖").on_hover_text("Zurück zum jetzigen Bereich").clicked() {
+                                ed.section = current_section.clone();
+                                ed.folder = cur_folder;
+                            }
+                        }
                     }
+                });
+                ui.end_row();
+            } else if ed.is_new {
+                ui.label(RichText::new("Ordner").color(MUTED));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} /", ed.a.date.format("%Y/%m/%d"))).monospace().color(MUTED));
+                    changed |= folder_field(ui, &mut ed.folder, &ed.a.title);
                 });
                 ui.end_row();
             }
@@ -400,10 +412,29 @@ impl HmbApp {
                         .auto_shrink([false, false])
                         .max_height(h - 14.0)
                         .show(ui, |ui| {
+                            // Option/Alt + up/down moves the current line (or all selected lines)
+                            let body_id = egui::Id::new("body_editor");
+                            if ui.memory(|m| m.has_focus(body_id)) {
+                                let (up, down) = ui.input_mut(|i| {
+                                    (
+                                        i.consume_key(egui::Modifiers::ALT, Key::ArrowUp),
+                                        i.consume_key(egui::Modifiers::ALT, Key::ArrowDown),
+                                    )
+                                });
+                                let range = egui::TextEdit::load_state(ui.ctx(), body_id).and_then(|st| st.cursor.char_range());
+                                if let (true, Some(r)) = (up || down, range) {
+                                    let (a, b) = (r.primary.index, r.secondary.index);
+                                    if let Some((text, s0, s1)) = store::move_lines(&ed.a.body, a.min(b), a.max(b), up) {
+                                        ed.a.body = text;
+                                        set_body_cursor(ui.ctx(), s0, s1);
+                                        changed = true;
+                                    }
+                                }
+                            }
                             let out = egui::TextEdit::multiline(&mut ed.a.body)
                                 .id(egui::Id::new("body_editor"))
                                 .font(TextStyle::Monospace)
-                                .hint_text("Artikel in Markdown schreiben …  (Rechtsklick: Snippets & Formatierung)")
+                                .hint_text("Artikel in Markdown schreiben …  (Rechtsklick: Snippets & Formatierung · Option+↑/↓: Zeile verschieben)")
                                 .frame(false)
                                 .desired_width(f32::INFINITY)
                                 .min_size(Vec2::new(0.0, h - 28.0))
@@ -503,5 +534,84 @@ impl HmbApp {
         if action_delete {
             self.confirm_delete = true;
         }
+        if action_move {
+            self.move_current();
+        }
     }
+}
+
+/// Bereich of an article, level by level (at most `store::MAX_SECTION_LEVELS`): each level can be
+/// typed or picked from the folders that already exist below the levels before it.
+fn section_picker(ui: &mut egui::Ui, cfg: &store::Config, section: &mut String) -> bool {
+    let mut levels: Vec<String> = section.split('/').map(String::from).collect();
+    while levels.last().is_some_and(|l| l.trim().is_empty()) {
+        levels.pop();
+    }
+    let mut changed = false;
+    let shown = (levels.len() + 1).min(store::MAX_SECTION_LEVELS);
+    let mut cut: Option<usize> = None;
+    for i in 0..shown {
+        if i > 0 {
+            ui.label(RichText::new("/").color(MUTED));
+        }
+        if levels.len() <= i {
+            levels.push(String::new());
+        }
+        let parent = levels[..i].join("/");
+        let existing = store::section_dirs(cfg, &parent);
+        let hint = if i == 0 { "Bereich" } else { "Unterbereich" };
+        let r = ui.add(egui::TextEdit::singleline(&mut levels[i]).hint_text(hint).desired_width(84.0));
+        if r.changed() {
+            changed = true;
+            if levels[i].trim().is_empty() {
+                cut = Some(i);
+            }
+        }
+        let tip = if existing.is_empty() { "Hier gibt es noch keine Unterordner – einfach einen Namen eintippen." } else { "Vorhandene Ordner" };
+        ui.menu_button("⏷", |ui| {
+            if existing.is_empty() {
+                ui.label(RichText::new("keine Unterordner").small().color(MUTED));
+            }
+            for d in &existing {
+                if ui.selectable_label(levels[i] == *d, d).clicked() {
+                    if levels[i] != *d {
+                        levels[i] = d.clone();
+                        levels.truncate(i + 1); // deeper levels belonged to the old folder
+                        changed = true;
+                    }
+                    ui.close();
+                }
+            }
+            if !levels[i].is_empty() {
+                ui.separator();
+                if ui.button("— leer (ab hier)").clicked() {
+                    cut = Some(i);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(tip);
+        if levels.len() <= i + 1 && levels[i].trim().is_empty() {
+            break;
+        }
+    }
+    if let Some(i) = cut {
+        levels.truncate(i);
+    }
+    let joined = levels.iter().map(|l| l.trim()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("/");
+    if joined != *section {
+        *section = joined;
+    }
+    changed
+}
+
+/// The new article's own folder; empty = made from the title.
+fn folder_field(ui: &mut egui::Ui, folder: &mut String, title: &str) -> bool {
+    let from_title = store::slugify(title, 40);
+    let hint = if from_title.is_empty() { "ordner (aus dem Titel)".to_string() } else { from_title };
+    ui.add(egui::TextEdit::singleline(folder).hint_text(hint).desired_width(140.0))
+        .on_hover_text("Ordner für genau diesen Artikel. Leer lassen: wird aus dem Titel gebildet.")
+        .changed()
 }
